@@ -351,6 +351,34 @@ def _inkling_model_key(m: Any, drafter: Any, adapter_tag: str = 'openuncensored-
     ).hexdigest()[:20]
 
 
+def _global_capacity(current: int, need: int) -> int:
+    """Keep small allocations geometric, but avoid a 16K-token jump on a 16 GB Mac."""
+    aligned = (need + 255) // 256 * 256
+    return max(aligned, current + min(current, 2048))
+
+
+class PrefillMonitor:
+    """Per-request hook for the serialized MLX state-only forwards, before each chunk."""
+
+    def __init__(self, forward, total, gone):
+        self.forward = forward
+        self.total = total
+        self.gone = gone
+        self.last_log = None
+
+    def __call__(self, ids, *, cache, **kwargs):
+        if self.gone is not None and self.gone():
+            raise server.ClientGone()
+        if cache.cfg.global_kv_mode == 'fp16':
+            # Instance only. Inkling2Cache.clone copies this allocation policy.
+            cache._grow_cap = _global_capacity
+        now = time.monotonic()
+        if self.total >= 4096 and (self.last_log is None or now - self.last_log >= 15):
+            server.log(f'prefill {cache.seq_len}/{self.total} tok | active {mx.get_active_memory()/1e9:.2f} GB')
+            self.last_log = now
+        return self.forward(ids, cache=cache, **kwargs)
+
+
 class ImageCache(PromptCache):
     """Require both token and image identity for each cached prefix.
 
@@ -579,7 +607,28 @@ class ImageCache(PromptCache):
             'drafter': drafter_state,
         }
 
+    def _extend_rolling(self, m, ids, *, ordered, prefill_chunk=generate.PREFILL_CHUNK,
+                        drafter=None, tap_visits=()):
+        """Consume the sole FP16 rolling state rather than cloning it before a long append."""
+        # Remove it before mutation: an interrupted extension cannot be reused as its old prefix.
+        entry = self._entries.pop()
+        start = len(entry['tokens'])
+        state = entry['cache']
+        if drafter is not None:
+            drafter.restore_context(entry['drafter'])
+        del entry
+        options = dict(prefill_chunk=prefill_chunk, tap_visits=tap_visits, drafter=drafter)
+        _, state, taps, pos = _prefill(m, ids[start:-1], state, ordered=False, output_head=False,
+                                      pos0=start, **options)
+        if drafter is not None:
+            drafter.push_context(taps, start_pos=pos)
+        self._store(ids[:-1], state, drafter)
+        # The last prompt token and speculative decoding use the working copy, never the snapshot.
+        result = _prefill(m, ids[-1:], state, ordered=ordered, pos0=len(ids) - 1, **options)
+        return (*result, start)
+
     def prefill(self, m, prompt_ids, **kwargs):
+        kwargs.setdefault('prefill_chunk', generate.PREFILL_CHUNK)
         ids = list(prompt_ids)
         draft = kwargs.get('drafter')
         drafting = draft is not None
@@ -591,6 +640,18 @@ class ImageCache(PromptCache):
             return super().prefill(m, ids, **kwargs)
 
         hit = self.lookup(m, ids, drafting)
+        if (self.max_entries == 1 and self._entries and len(self._entries[0]['tokens']) >= 8192
+                and (self.cache_dir is None or self.prefix_only)
+                and getattr(getattr(m, 'cfg', None), 'global_kv_mode', None) == 'fp16'):
+            if hit is None and len(ids) < self.prefix_size:
+                # A small unrelated request (e.g. a title) needn't evict a long tool loop.
+                return generate._prefill_prompt(m, ids, prompt_cache=None, **kwargs)
+            if hit is not self._entries[0]:
+                # This request will replace the rolling slot. Avoid overlapping the two.
+                self._entries.clear()
+            elif hit is not self.prefix and hit is not self.frame and len(hit['tokens']) < len(ids) - 1:
+                del hit
+                return self._extend_rolling(m, ids, **kwargs)
         if hit is not None:
             hit_len = len(hit['tokens'])
             # A longer pre-image checkpoint helps on the next changed screenshot.
@@ -825,7 +886,15 @@ class Inkling(server.Engine):
             if gone():
                 raise server.ClientGone()
         try:
-            return self._run_locked(job, emit, gone)
+            forward = self.m.forward_prefill_chunk
+            self.m.forward_prefill_chunk = PrefillMonitor(forward, len(job['ids']), gone)
+            try:
+                return self._run_locked(job, emit, gone)
+            finally:
+                self.m.forward_prefill_chunk = forward
+                # The reusable drafter state is already saved with its matching prompt snapshot.
+                if self.drafter is not None:
+                    self.drafter.reset()
         finally:
             try:
                 mx.clear_cache()
@@ -861,6 +930,7 @@ class Inkling(server.Engine):
                    if owner and owner[0] is self.m and owner[1] is self.drafter else None)
             if hit is not None:
                 images = images[len(hit['images']):]
+            del hit  # Don't pin the previous turn throughout prefill and decoding.
         if not images:
             return super()._run(job, emit, gone)
         features = mx.concatenate([encode(self.tower, im) for im in images])

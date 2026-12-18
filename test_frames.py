@@ -74,6 +74,80 @@ class Frames(unittest.TestCase):
         self.assertFalse(self.parse('click<|content_invoke_tool_json|>{"name":"other","args":{}}<|end_message|>'))
 
 
+class LongPrefill(unittest.TestCase):
+    def test_global_slot_growth_and_values(self):
+        from runtime_mlx.inkling.model import Inkling2Cache
+        cfg = SimpleNamespace(total_visits=1, use_fast_metal=True, sliding_window_size=1024,
+                              global_kv_mode='fp16', global_kv_plan=None)
+        # Run real MLX KV operations for a single global slot, without loading weights.
+        def append(ids, *, cache):
+            block = mx.broadcast_to(mx.array(ids, mx.float16)[None, None, :, None], (2, 8, len(ids), 128))
+            cache.update_kv_f16(0, block, is_sliding=False)
+            cache.seq_len += len(ids)
+            return None, cache
+
+        model = SimpleNamespace(cfg=cfg, make_cache=lambda: Inkling2Cache(cfg), forward_argmax=append)
+        cache = ImageCache(prefix_only=True)
+        ids = [i % 127 for i in range(27755)]
+
+        def run(tokens, reused, **options):
+            _, state, _, _, hit = cache.prefill(model, tokens, ordered=False, **options)
+            self.assertEqual(hit, reused)
+            self.assertEqual(state.kv_len, [len(tokens)])
+            self.assertEqual(state.kv_f16[0][0, 0, :len(tokens), 0].tolist(), tokens)
+            return state.kv_bytes() // 1024**2
+
+        stock = run(ids[:17565], 0, prefill_chunk=1024), run(ids, 17564, prefill_chunk=1024)
+        cache.clear()
+        model.forward_prefill_chunk = inkling_server.PrefillMonitor(append, len(ids), lambda: False)
+        with patch.object(server, 'log'):
+            first = run(ids[:17565], 0, prefill_chunk=1024)
+            run([3] * 1221, 0)
+            extended = run(ids, 17564, prefill_chunk=1024)
+            self.assertEqual((first, extended), (72, 112))
+            self.assertLess(first, stock[0])
+            self.assertLess(extended, stock[1])
+            self.assertEqual(run(ids, 27754), 112)
+            run(ids[:5000] + [7] * 5000, 3840)
+
+    def test_append_handoff_and_interrupted_turn(self):
+        cache = ImageCache(prefix_only=True)
+        model = SimpleNamespace(cfg=SimpleNamespace(global_kv_mode='fp16'))
+        draft = Mock()
+        cache._owner = (model, draft)
+        original = [1] * 8200
+        cache._store(original, Mock(), draft)
+        previous = cache._entries[0]
+        ids = original + [2, 3, 4]
+        state = previous['cache']
+        with patch('inkling_server._prefill', return_value=(None, state, 'taps', 8200)) as step:
+            result = cache.prefill(model, ids, ordered=False, prefill_chunk=1024, drafter=draft)
+        self.assertEqual(result[-1], 8200)
+        self.assertIs(step.call_args_list[0].args[2], state)
+        self.assertEqual([call.args[1] for call in step.call_args_list], [[2, 3], [4]])
+        draft.restore_context.assert_called_once_with(previous['drafter'])
+        draft.push_context.assert_called_once_with('taps', start_pos=8200)
+        self.assertIsNot(cache._match(ids, True)['cache'], state)
+        with patch('inkling_server._prefill', side_effect=server.ClientGone):
+            with self.assertRaises(server.ClientGone):
+                cache.prefill(model, ids + [5], ordered=False, prefill_chunk=1024, drafter=draft)
+        self.assertIsNone(cache._match(ids, True))
+
+    def test_disconnect_between_chunks_releases_gpu_and_draft(self):
+        engine = object.__new__(Inkling)
+        engine._gpu_lock = threading.Lock()
+        forward = Mock()
+        engine.m = SimpleNamespace(forward_prefill_chunk=forward)
+        engine.drafter = Mock()
+        engine._run_locked = lambda *args: engine.m.forward_prefill_chunk([1], cache=None)
+        with self.assertRaises(server.ClientGone):
+            engine._run({'ids': [1]}, None, lambda: True)
+        forward.assert_not_called()
+        self.assertIs(engine.m.forward_prefill_chunk, forward)
+        engine.drafter.reset.assert_called_once()
+        self.assertFalse(engine._gpu_lock.locked())
+
+
 class ScreenshotPrefixes(unittest.TestCase):
     def test_exact_checkpoint_and_rolling_cache(self):
         cache = ImageCache(max_entries=1, min_tokens=1)

@@ -63,13 +63,17 @@ Use trusted inputs. The wrapper enables only `Read`, requires folder trust for p
 
 - [LookAtMyQuant](https://github.com/ShinMegamiBoson/lookatmyquant) 0.8.7 with the [5.4 GB quant](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB), [4-bit DSpark v2 drafter](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter) and [OpenUncensored LoRA](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored-LoRA). Check startup output for 20/20 attention projections. That count verifies attachment, not behavior. Consult upstream licenses for each component.
 - BF16 vision via [MLX-VLM](https://github.com/Blaizzy/mlx-vlm) 0.8.5 (with zero-padding before `/127.5 - 1.0` so padded borders normalize to exact `-1.0`). Setup extracts selected modules and license from a checksum-verified wheel. This integration uses private LookAtMyQuant APIs. Retest screenshot and tool-result paths after upgrades.
-- 32,768 tokens including images and output, 4,096 default output tokens, temperature 0, Latin codec, FP16 global KV and 1,024-token prefill chunks. The Latin codec uses a reduced output vocabulary. For the 5.4 GB model, the Metal wired limit is the lower of 7.2 GB and the system recommendation.
+- 32,768 tokens including images and output, 4,096 default output tokens, temperature 0, Latin codec, FP16 global KV and 1,024-token prefill chunks. The Latin codec uses a reduced output vocabulary. For the 5.4 GB model, the idle Metal wired limit is the lower of 7.2 GB and the system recommendation. During generation LookAtMyQuant uses the system recommendation, then restores the idle limit.
 - Greedy decoding uses EAGLE-2. On the M4 Air the default tuning uses `max_T=8`, `draft_ms=10.0` and `ntg=24` for dequantization. Set `INKLING_M4_ACCEL=0` for stock settings. For linear DSpark verification, run `INKLING_DRAFT_WIDTH=4 ./run.sh`. Valid widths: `0` (EAGLE-2), `3`, `4`, `5`, `6`. Positive temperatures use the upstream sampler.
 - API routes: `/v1/chat/completions`, `/v1/responses` and `/v1/messages`. GPU execution is serialized with a default admission limit of four requests. `tool_choice: "required"` and Anthropic `any` are treated as `auto`. Validate tool calls and arguments in the client.
 
 ### Prompt privacy and restart reuse
 
 Use `./run.sh` for RAM-only caching. Check `usage.prompt_tokens_details.cached_tokens` for reuse. Matching requires the token prefix and, for cached images, matching dimensions and pixels. Only single-image requests can use the frame shortcut. Set `cache_prompt: false` to bypass prompt reuse. OCR has a separate one-frame cache.
+
+With RAM-only or prefix-only caching, exact appends to a rolling FP16 snapshot of at least 8,192 tokens reuse its storage during prefill. A short cache miss (under 3,840 tokens) bypasses that slot so a side request such as a title can’t displace the long turn. If an append is interrupted before the new snapshot is ready, the next call may need to rebuild it.
+
+For prompts of at least 4,096 tokens, check the server log for prefill position and active MLX memory at chunk boundaries, at most once every 15 seconds per request. A disconnected client can cancel prefill between chunks. The FP16 global KV buffers grow in smaller steps on long prompts. In the single-slot MLX test with 1,024-token chunks, allocation fell from 128 MiB to 72 MiB at 17,565 tokens and to 112 MiB at 27,755 tokens. These are buffer sizes, not total memory or latency measurements.
 
 To reuse one 3,840-token opening text prefix across restarts, start the server with a dedicated, private directory on encrypted storage:
 
