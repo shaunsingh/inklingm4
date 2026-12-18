@@ -12,7 +12,7 @@ from labels import CLICK
 ROOT = Path(__file__).resolve().parent
 
 
-def propose(file, instruction, mode, limit, effort=None, *, max_side=None):
+def propose(file, instruction, mode, limit, effort=None, *, max_side=None, cache=True):
     path = ROOT / file
     if max_side:
         from PIL import Image
@@ -26,7 +26,7 @@ def propose(file, instruction, mode, limit, effort=None, *, max_side=None):
     png = base64.b64encode(raw).decode()
     image = {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + png}}
     req = {'messages': [{'role': 'user', 'content': [image, {'type': 'text', 'text': instruction}]}],
-           'model': 'inkling-2-mini', 'tools': [CLICK], 'max_tokens': limit}
+           'model': 'inkling-2-mini', 'tools': [CLICK], 'max_tokens': limit, 'cache_prompt': cache}
     if effort is not None:
         req['reasoning_effort'] = effort
     if mode == 'named':
@@ -75,6 +75,7 @@ if __name__ == '__main__':
     parser.add_argument('mode', choices=['auto', 'named', 'labels'])
     parser.add_argument('--limit', type=int, default=768)
     parser.add_argument('--both', action='store_true')
+    parser.add_argument('--brief', action='store_true', help='Use short quoted labels on the dialogs')
     parser.add_argument('--effort', choices=['none', 'minimal', 'low'])
     parser.add_argument('--toolbar', action='store_true', help='Include smaller labels and an icon')
     parser.add_argument('--max-side', type=int, help='Downsample fixtures before upload, keeping aspect ratio')
@@ -89,9 +90,10 @@ if __name__ == '__main__':
             hit = abs(p.get('x', -100) * 1.28 - x) < 50 and abs(p.get('y', -100) * .8 - y) < 16
             print(target, round(elapsed, 3), finish, p, 'hit' if hit else 'miss', usage, flush=True)
         raise SystemExit
-    for target in (['Save', 'Discard'] if args.both else ['Save']):
-        for side in ('left', 'right'):
-            text = f'Click the center of the {target} button. Call click once, using normalized 0-1000 coordinates.'
+    for side in ('left', 'right'):
+        for target in (['Save', 'Discard'] if args.both else ['Save']):
+            text = (f'Click "{target}"' if args.brief else
+                    f'Click the center of the {target} button. Call click once, using normalized 0-1000 coordinates.')
             elapsed, finish, p, usage = propose(f'target-{side}.png', text, args.mode, args.limit, args.effort,
                                                 max_side=args.max_side)
             x0 = 125 if (side == 'left') == (target == 'Save') else 575

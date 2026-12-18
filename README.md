@@ -67,7 +67,9 @@ Use trusted inputs. Droid performs the file reads. The wrapper enables only `Rea
 - [LookAtMyQuant](https://github.com/ShinMegamiBoson/lookatmyquant) 0.8.7 with the [5.4 GB quant](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB), [4-bit DSpark v2 drafter](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter) and [OpenUncensored LoRA](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored-LoRA). Check startup output for 20/20 attention projections. That count verifies attachment, not behavior. Consult upstream licenses for each component.
 - BF16 vision via [MLX-VLM](https://github.com/Blaizzy/mlx-vlm) 0.8.5. Setup extracts selected modules and license from a checksum-verified wheel. This integration uses private LookAtMyQuant APIs. Retest screenshot and tool-result paths after upgrades.
 - 32,768 tokens including images and output, 4,096 default output tokens, temperature 0, FP8 global KV and 1,024-token prefill chunks. The idle Metal wired limit is the lower of 6.4 GB and the system recommendation. LookAtMyQuant temporarily requests the system recommendation during generation. Neither setting limits total memory use.
-- MLX allocation cache: 256 MiB. Prompt reuse is separate. Keep one text checkpoint and the latest prompt snapshot in RAM. For a new screenshot sequence, cache up to 6,144 tokens before the first image if at least 256 precede it. For long text sessions or varying instructions with a shared Droid prefix, use 3,840 tokens.
+- MLX allocation cache: 256 MiB. Prompt reuse is separate. Keep a rolling snapshot of the latest prompt and up to two shorter checkpoints in RAM:
+  - **New screenshot, same instructions:** reuse up to 6,144 tokens before the first image when there are at least 256. For long text sessions or varying instructions with a shared Droid prefix, reuse 3,840 tokens.
+  - **Same screenshot, new question:** put the image before the question. With a short header (under 256 tokens) and one image, cache through its last patch if the combined prefix is 256 to 1,855 tokens. Use the same tool definitions, effort and preceding text across requests.
 - Reuse requires matching token IDs, model and drafter. For image reuse the previous pixels and dimensions must also match. Check `usage.prompt_tokens_details.cached_tokens`. Set `cache_prompt: false` to bypass prompt reuse. OCR has a separate one-frame cache.
 - Greedy decoding: stock EAGLE-2. To experiment with linear DSpark verification and up to eight copy tokens, run `INKLING_DRAFT_WIDTH=4 ./run.sh`. Valid widths: `0` (stock), `3`, `4`, `5`, `6`. Positive temperatures use the upstream sampler.
 
@@ -80,9 +82,12 @@ Use trusted inputs. Droid performs the file reads. The wrapper enables only `Rea
 .venv/bin/python bench_decode.py --widths 4 0 --dialogs --cache-mib 256
 # With the server running:
 .venv/bin/python bench_inkling.py auto --effort low --limit 768
+.venv/bin/python bench_inkling.py auto --effort none --toolbar --limit 384
+.venv/bin/python bench_inkling.py auto --effort none --both --brief --limit 384
 .venv/bin/python bench_inkling.py labels --both --toolbar --limit 768
 .venv/bin/python bench_inkling.py labels --inbox --limit 768
 .venv/bin/python bench_prefix.py          # replaces the warm text checkpoint
+.venv/bin/python bench_prefix.py --frame  # different questions on the same frame
 ```
 
 ### Measurements on the 16 GB M4 Air
@@ -117,3 +122,24 @@ In `bench_prefix.py`, the 5,561-token prompt starts with a long catalog. Swappin
 The two earlier Droid text sessions each generated 132 tokens. Initial prefill fell from 44.7 to 8.6 seconds.
 
 Native OCR found 28/40 synthetic targets and adaptive OCR found 40/40. In a separate endpoint run, 11/11 label proposals landed inside the targets at a median 46 ms including repeated frames. The `+` icon required model inference and took 32.1 seconds. These are individual synthetic measurements, not general accuracy or latency estimates.
+
+#### Different questions on one screenshot
+
+On battery, I compared two runs of `bench_inkling.py auto --effort none --toolbar --limit 384` without OCR. Both hit all six targets, including the two mirrored Save buttons. The first toolbar question was `Export PDF`. Each subsequent question reused 574 tokens with the frame checkpoint.
+
+| Toolbar follow-up | Before | With frame checkpoint | Completion tokens, before / after |
+| --- | ---: | ---: | ---: |
+| New Tab | 15.65 s | 8.46 s | 100 / 100 |
+| Preview | 19.28 s | 28.97 s | 122 / 286 |
+| + | 29.73 s | 19.64 s | 191 / 191 |
+
+Total prefill for the three follow-ups fell from 20.6 to 1.3 seconds. The model generated more tokens for Preview. The three follow-ups took 64.67 vs 57.06 seconds combined, while the full six-request run including new frames took 134.55 vs 147.86 seconds. Generation speed varied between runs.
+
+To isolate input processing, I warmed each image and alternated the order of reuse and bypass for four new questions per image (`bench_prefix.py --frame`). Median HTTP latency with a one-token output limit:
+
+| Fixture | Bypass | Reuse | Cached tokens |
+| --- | ---: | ---: | ---: |
+| Toolbar (1120 × 640) | 7.507 s | 0.514 s | 574 |
+| Inbox (1280 × 800) | 10.614 s | 0.544 s | 766 |
+
+These one-token probes measure startup latency, not completed tool calls or decoding throughput.

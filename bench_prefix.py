@@ -1,9 +1,13 @@
-"""Compare independent image prompts with identical token IDs, with and without reuse."""
+"""Compare changed pixels or changed questions with and without prompt reuse."""
+import argparse
 import base64
 import json
 import time
 import urllib.request
 from pathlib import Path
+from statistics import median
+
+from bench_inkling import propose
 
 ROOT = Path(__file__).parent
 URL = 'http://127.0.0.1:8080/v1/chat/completions'
@@ -30,7 +34,32 @@ def probe(side, cache):
     return text, cached, usage['prompt_tokens']
 
 
-if __name__ == '__main__':
+def changed_questions():
+    """Time one-token HTTP responses, independent of how much reasoning follows."""
+    for image, labels, patches in [
+        ('toolbar.png', ['New Tab', 'Preview', 'Export PDF', '+'], 448),
+        ('inbox.png', ['Forward', 'Drafts', 'Print', 'Scheduled'], 640),
+    ]:
+        # Warm up the frame without using any of the timed questions.
+        propose(image, 'Describe this screen.', 'auto', 1, 'none')
+        samples = {True: [], False: []}
+        for i, label in enumerate(labels):
+            for reuse in ((True, False) if i % 2 == 0 else (False, True)):
+                elapsed, _, _, usage = propose(image, f'Click "{label}"', 'auto', 1, 'none', cache=reuse)
+                cached = usage.get('prompt_tokens_details', {}).get('cached_tokens', 0)
+                print(image, label, 'reuse' if reuse else 'bypass', round(elapsed, 3), cached, flush=True)
+                if usage['completion_tokens'] != 1:
+                    raise SystemExit('Expected one completion token')
+                if reuse and not patches <= cached < usage['prompt_tokens'] - 1:
+                    raise SystemExit('Expected the shared screenshot, not an identical retry')
+                if not reuse and cached:
+                    raise SystemExit('Unexpected reuse on bypass')
+                samples[reuse].append(elapsed)
+        print(image, 'median one-token HTTP seconds:',
+              'reuse', round(median(samples[True]), 3), 'bypass', round(median(samples[False]), 3))
+
+
+def changed_pixels():
     left, _, n = probe('left', True)
     right, shared, m = probe('right', True)
     retry, repeated, _ = probe('right', True)
@@ -40,3 +69,12 @@ if __name__ == '__main__':
     # The 800 x 400 fixture adds 200 patches, then the question and chat suffix.
     if not (n == m and 3840 < shared <= m - 200 and repeated == m-1 and bypass == 0):
         raise SystemExit('Unexpected prefix reuse')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--frame', action='store_true', help='Vary the question after a fixed image')
+    if parser.parse_args().frame:
+        changed_questions()
+    else:
+        changed_pixels()

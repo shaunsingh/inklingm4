@@ -106,13 +106,35 @@ class ImageCache(PromptCache):
     # Bound the extra KV state to six prefill chunks, even on long transcripts.
     image_prefix_limit = 6144
     prefix = None
+    frame = None
 
     def clear(self):
         self.prefix = None
+        self.frame = None
         super().clear()
 
+    def _checkpoint(self, ids):
+        """Return the prefix length and any images it covers, or zero to skip."""
+        if IMAGE not in ids:
+            return self.prefix_size, ()
+        boundary = ids.index(IMAGE)
+        if boundary < 256:
+            # A short header followed by one screenshot: reuse all its patches
+            # across different questions. Never split an image or cache history.
+            if len(self.fingerprints) == 1:
+                end = len(ids) - ids[::-1].index(IMAGE)
+                if 256 <= end <= 1855:  # 255 header tokens + 40 x 40 patches
+                    return end, self.fingerprints
+            return 0, ()
+        # Long instructions: reuse text even when pixels change. Prefer the
+        # shorter Droid checkpoint when only the leading instructions match.
+        n = self.prefix_size
+        previous = self.prefix['tokens'] if self.prefix is not None else []
+        if len(previous) >= n and previous[:n] == ids[:n]:
+            return n, ()
+        return min(boundary, self.image_prefix_limit), ()
+
     def prefill(self, m, prompt_ids, **kwargs):
-        # Snapshot only text and retain it independently of the rolling prompt.
         draft = kwargs.get('drafter')
         if self._owner is None or self._owner[0] is not m or self._owner[1] is not draft:
             self.clear()
@@ -120,22 +142,13 @@ class ImageCache(PromptCache):
         if self.max_entries < 1 or self._match(prompt_ids, draft is not None) is not None:
             return super().prefill(m, prompt_ids, **kwargs)
 
-        n = self.prefix_size
-        if IMAGE in prompt_ids:
-            # Independent frames often differ only in pixels. Snapshot the text
-            # before the first patch, never a partial image. If that text varies
-            # across launches, fall back to the shorter shared Droid checkpoint.
-            boundary = prompt_ids.index(IMAGE)
-            previous = self.prefix['tokens'] if self.prefix is not None else []
-            shared = len(previous) >= n and previous[:n] == prompt_ids[:n]
-            if not shared:
-                n = min(boundary, self.image_prefix_limit)
-            if n < 256 or n > boundary:
-                return super().prefill(m, prompt_ids, **kwargs)
-        if len(prompt_ids) <= n + 1:
+        self.frame = None
+        n, images = self._checkpoint(prompt_ids)
+        if not n or len(prompt_ids) <= n + 1:
             return super().prefill(m, prompt_ids, **kwargs)
 
-        self.prefix = None
+        if not images:
+            self.prefix = None
         if draft is not None:
             draft.reset()
         _, state, taps, start = _prefill(
@@ -143,22 +156,25 @@ class ImageCache(PromptCache):
             prefill_chunk=kwargs['prefill_chunk'], tap_visits=kwargs.get('tap_visits', ()), drafter=draft)
         if draft is not None:
             draft.push_context(taps, start_pos=start)
-        self.prefix = dict(tokens=list(prompt_ids[:n]), cache=state, images=(),
-                           drafter=draft.context_state() if draft is not None else None)
+        snapshot = dict(tokens=list(prompt_ids[:n]), cache=state, images=images,
+                        drafter=draft.context_state() if draft is not None else None)
+        if images:
+            self.frame = snapshot
+        else:
+            self.prefix = snapshot
         # Same-request prefill does not count as a hit in API usage.
         result = super().prefill(m, prompt_ids, **kwargs)
         return (*result[:-1], 0)
 
     def _match(self, ids, drafting):
         hit = super()._match(ids, drafting)
-        if hit is not None:
-            saved = hit['images']
-            if saved == self.fingerprints[:len(saved)]:
-                return hit
-        prefix = self.prefix
-        if (prefix is not None and (prefix['drafter'] is not None) == drafting
-                and len(ids) > len(prefix['tokens']) and ids[:len(prefix['tokens'])] == prefix['tokens']):
-            return prefix
+        for entry in (hit, self.frame, self.prefix):
+            if entry is None or (entry['drafter'] is not None) != drafting:
+                continue
+            n = len(entry['tokens'])
+            saved = entry['images']
+            if n < len(ids) and ids[:n] == entry['tokens'] and saved == self.fingerprints[:len(saved)]:
+                return entry
         return None
 
     def _store(self, tokens, cache, drafter):
@@ -293,9 +309,7 @@ class Inkling(server.Engine):
         cache = self.prompt_cache if job['use_cache'] else None
         if cache is not None:
             cache.fingerprints = tuple((im.size, hashlib.sha256(im.tobytes()).digest()) for im in images)
-            # The snapshot ends one token before the prompt ends, always after
-            # the last image. Skip its vision pass as well as its text prefill.
-            # Match the same model and drafter that prefill will use before skipping pixels.
+            # Skip only complete images covered by the matching snapshot.
             owner = cache._owner
             hit = (cache._match(job['ids'], self.drafter is not None)
                    if owner and owner[0] is self.m and owner[1] is self.drafter else None)

@@ -104,6 +104,30 @@ class ScreenshotPrefixes(unittest.TestCase):
             self.assertEqual(run([1] * 4000 + [2], b'left'), 0)
             self.assertEqual(run([1] * 4000 + [3], b'right'), cache.prefix_size)
 
+    def test_new_question_after_same_frame(self):
+        cache = ImageCache(max_entries=1)
+        model, draft = Mock(), Mock()
+        result = (None, Mock(), None, 0)
+        header = [1] * 100
+        patches = [IMAGE] * 200
+        with patch('runtime_mlx.inkling.generate._prefill', return_value=result), \
+                patch('inkling_server._prefill', return_value=result):
+            def ask(question, pixels=b'a', size=(800, 400), drafter=draft):
+                cache.fingerprints = ((size, pixels),)
+                ids = header + patches + [2, question, 4]
+                return cache.prefill(model, ids, prefill_chunk=1024, ordered=False, drafter=drafter)[-1]
+
+            self.assertEqual(ask(10), 0)
+            self.assertEqual(ask(11), 300)
+            self.assertEqual(ask(11), 302)
+            self.assertEqual(ask(12, b'b'), 0)
+            self.assertEqual(ask(13, b'b', (400, 800)), 0)
+            self.assertEqual(ask(14, b'b', (400, 800), Mock()), 0)
+            cache.clear()
+            self.assertEqual(ask(15), 0)
+            header[0] = 9
+            self.assertEqual(ask(16), 0)
+
     def test_shared_text_with_changed_screenshot_and_drafter(self):
         cache = ImageCache(max_entries=1, min_tokens=1)
         model, draft = Mock(), Mock()
