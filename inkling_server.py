@@ -6,15 +6,16 @@ import json
 import os
 import re
 import uuid
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
 from PIL import Image, ImageOps
-from runtime_mlx import lora_io, server
+from runtime_mlx import inkling, lora_io, server
 from runtime_mlx.inkling import PromptCache
-from runtime_mlx.inkling.generate import _prefill
+from runtime_mlx.inkling.generate import _prefill, stream_dspark
 import labels
 from vendor.mlx_vlm.models.inkling2.vision import VisionModel
 
@@ -102,6 +103,8 @@ class ImageCache(PromptCache):
     fingerprints = ()
     # Droid shared 3,892 to 4,220 tokens across fresh launches. Round down to 256.
     prefix_size = 3840
+    # Bound the extra KV state to six prefill chunks, even on long transcripts.
+    image_prefix_limit = 6144
     prefix = None
 
     def clear(self):
@@ -114,9 +117,22 @@ class ImageCache(PromptCache):
         if self._owner is None or self._owner[0] is not m or self._owner[1] is not draft:
             self.clear()
             self._owner = (m, draft)
+        if self.max_entries < 1 or self._match(prompt_ids, draft is not None) is not None:
+            return super().prefill(m, prompt_ids, **kwargs)
+
         n = self.prefix_size
-        if (self.max_entries < 1 or len(prompt_ids) <= n + 1 or IMAGE in prompt_ids[:n]
-                or self._match(prompt_ids, draft is not None) is not None):
+        if IMAGE in prompt_ids:
+            # Independent frames often differ only in pixels. Snapshot the text
+            # before the first patch, never a partial image. If that text varies
+            # across launches, fall back to the shorter shared Droid checkpoint.
+            boundary = prompt_ids.index(IMAGE)
+            previous = self.prefix['tokens'] if self.prefix is not None else []
+            shared = len(previous) >= n and previous[:n] == prompt_ids[:n]
+            if not shared:
+                n = min(boundary, self.image_prefix_limit)
+            if n < 256 or n > boundary:
+                return super().prefill(m, prompt_ids, **kwargs)
+        if len(prompt_ids) <= n + 1:
             return super().prefill(m, prompt_ids, **kwargs)
 
         self.prefix = None
@@ -141,7 +157,7 @@ class ImageCache(PromptCache):
                 return hit
         prefix = self.prefix
         if (prefix is not None and (prefix['drafter'] is not None) == drafting
-                and len(ids) > self.prefix_size and ids[:self.prefix_size] == prefix['tokens']):
+                and len(ids) > len(prefix['tokens']) and ids[:len(prefix['tokens'])] == prefix['tokens']):
             return prefix
         return None
 
@@ -189,7 +205,17 @@ class OutputParser(server.OutputParser):
     def close(self):
         return self._release() + super().close()
 
+
+def decode(model, drafter, ids, *, width, **options):
+    """Use narrow linear verification only for greedy single-stream requests."""
+    if width and options['temp'] == 0:
+        options.update(draft_len=width, ngram=True, ngram_max_draft=8)
+    return stream_dspark(model, drafter, ids, **options)
+
+
 class Inkling(server.Engine):
+    cache_mib = 256
+
     def _load(self, args):
         if args.max_batch != 1:
             raise ValueError('Image embedding requires single-stream inference')
@@ -197,8 +223,9 @@ class Inkling(server.Engine):
         limit = mx.device_info()['max_recommended_working_set_size']
         resident = min(limit, 6_400_000_000)
         mx.set_wired_limit(resident)
-        mx.set_cache_limit(1024**3)
-        server.log(f'Metal resident limit {resident/1e9:.2f} GB of {limit/1e9:.2f} GB')
+        mx.set_cache_limit(self.cache_mib * 1024**2)
+        server.log(f'Metal resident limit {resident/1e9:.2f} GB of {limit/1e9:.2f} GB, '
+                   f'MLX allocation cache {self.cache_mib} MiB')
         super()._load(args)
         self.max_concurrent = 1
         if args.prompt_cache:
@@ -301,6 +328,14 @@ class Inkling(server.Engine):
 
 
 if __name__ == '__main__':
+    setting = os.environ.get('INKLING_DRAFT_WIDTH', '0')
+    if setting not in ('0', '3', '4', '5', '6'):
+        raise SystemExit('INKLING_DRAFT_WIDTH must be 0 (stock), 3, 4, 5 or 6')
+    width = int(setting)
+    # LAMQ imports the package-level entry point inside Engine._run.
+    if width:
+        inkling.stream_dspark = partial(decode, width=width)
+    server.log(f'Greedy DSpark: linear {width}' if width else 'Greedy DSpark: stock')
     server.Engine = Inkling
     server.OutputParser = OutputParser
     server.normalize_messages = normalize_messages

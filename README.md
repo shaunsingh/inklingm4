@@ -66,14 +66,18 @@ Use trusted inputs. Droid performs the file reads. The wrapper enables only `Rea
 
 - [LookAtMyQuant](https://github.com/ShinMegamiBoson/lookatmyquant) 0.8.7 with the [5.4 GB quant](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB), [4-bit DSpark v2 drafter](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter) and [OpenUncensored LoRA](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored-LoRA). Check startup output for 20/20 attention projections. That count verifies attachment, not behavior. Consult upstream licenses for each component.
 - BF16 vision via [MLX-VLM](https://github.com/Blaizzy/mlx-vlm) 0.8.5. Setup extracts selected modules and license from a checksum-verified wheel. This integration uses private LookAtMyQuant APIs. Retest screenshot and tool-result paths after upgrades.
-- 32,768 tokens including images and output, 4,096 default output tokens, temperature 0, FP8 global KV and 1,024-token prefill chunks. Metal resident limit: the lower of 6.4 GB and the system recommendation. This is not a total memory cap.
-- The server keeps a 3,840-token text checkpoint plus the most recent prompt snapshot in RAM. Reuse requires matching token IDs, model and drafter. For image reuse the previous pixels and dimensions must also match. Check `usage.prompt_tokens_details.cached_tokens`. Set `cache_prompt: false` to bypass prompt reuse. OCR has a separate one-frame cache.
+- 32,768 tokens including images and output, 4,096 default output tokens, temperature 0, FP8 global KV and 1,024-token prefill chunks. The idle Metal wired limit is the lower of 6.4 GB and the system recommendation. LookAtMyQuant temporarily requests the system recommendation during generation. Neither setting limits total memory use.
+- MLX allocation cache: 256 MiB. Prompt reuse is separate. Keep one text checkpoint and the latest prompt snapshot in RAM. For a new screenshot sequence, cache up to 6,144 tokens before the first image if at least 256 precede it. For long text sessions or varying instructions with a shared Droid prefix, use 3,840 tokens.
+- Reuse requires matching token IDs, model and drafter. For image reuse the previous pixels and dimensions must also match. Check `usage.prompt_tokens_details.cached_tokens`. Set `cache_prompt: false` to bypass prompt reuse. OCR has a separate one-frame cache.
+- Greedy decoding: stock EAGLE-2. To experiment with linear DSpark verification and up to eight copy tokens, run `INKLING_DRAFT_WIDTH=4 ./run.sh`. Valid widths: `0` (stock), `3`, `4`, `5`, `6`. Positive temperatures use the upstream sampler.
 
 ## Verification
 
 ```sh
 .venv/bin/python -m unittest test_frames  # needs the downloaded tokenizer
 .venv/bin/python bench_labels.py          # OCR only
+# Stop the server before this offline comparison to fit one model in memory:
+.venv/bin/python bench_decode.py --widths 4 0 --dialogs --cache-mib 256
 # With the server running:
 .venv/bin/python bench_inkling.py auto --effort low --limit 768
 .venv/bin/python bench_inkling.py labels --both --toolbar --limit 768
@@ -83,14 +87,33 @@ Use trusted inputs. Droid performs the file reads. The wrapper enables only `Rea
 
 ### Measurements on the 16 GB M4 Air
 
+#### Decode throughput
+
+With the 8-core GPU on AC power, I warmed each width and rotated the starting width across three text prompts, then reversed the order between the two dialogs. These are decode tokens/s from LookAtMyQuant, excluding prefill, with prompt reuse off. The text limit was 128 tokens including reasoning. Code and prose reached the limit. Each cell represents one generation.
+
+| 256 MiB allocation cache | Stock EAGLE-2 | Linear 4 |
+| --- | ---: | ---: |
+| Planets | 11.70 | 10.48 |
+| Binary search | 11.77 | 10.15 |
+| Prose | 8.70 | 8.19 |
+| Save on left | 10.88 | 10.39 |
+| Save on right | 11.61 | 11.17 |
+
+Both strategies proposed points inside both targets. The token hashes matched for code and both dialogs, but differed for planets and prose. In an earlier sweep with `--cache-mib 1024 --widths 0 3 4 5`, text medians were 9.09, 9.10, 10.03 and 9.18 tokens/s respectively. Run order and load varied, so these runs don't isolate the effect of the allocation cache. Use `--repeats 3` for multiple text sweeps. Compare wall times and token counts as well as decode rates.
+
+#### End-to-end latency
+
 | Synthetic probe | Time | Reused prompt tokens |
 | --- | ---: | ---: |
 | Droid text, first launch | 57.2 s | 0 on first call |
 | Droid text, repeated after an image session | 21.1 s | 3,840 on first call |
-| 5,561-token screenshot request, cache bypassed | 56.8 s | 0 |
-| Same text with changed pixels | 21.8 s | 3,840 |
-| Identical image retry | 4.4 s | 5,560 |
+| Changed screenshot, previous fixed checkpoint | 27.18 s | 3,840 |
+| Changed screenshot, new pre-image checkpoint | 8.87 s | 5,341 |
+| Identical image retry, new profile | 5.24 s | 5,560 |
+| Cache bypassed, new profile | 70.21 s | 0 |
 
-The two text sessions each generated 132 tokens. Initial prefill fell from 44.7 to 8.6 seconds. On the mirrored dialogs, changing the pixels changed the answer from `Discard` to `Save`. MLX reported 6.02 GB active after vision load and 9.96 GB peak during these probes.
+In `bench_prefix.py`, the 5,561-token prompt starts with a long catalog. Swapping the screenshot changed the answer from `Discard` to `Save`. With the new checkpoint, prefill on the changed frame fell from 21.6 to 3.5 seconds. Both runs generated 61 tokens for `Save`. The first frame took 75.52 and 72.17 seconds respectively. MLX reported 6.02 GB active after vision load and a peak of 10.03 GB in the new run. This gain depends on a shared text prefix before the image.
+
+The two earlier Droid text sessions each generated 132 tokens. Initial prefill fell from 44.7 to 8.6 seconds.
 
 Native OCR found 28/40 synthetic targets and adaptive OCR found 40/40. In a separate endpoint run, 11/11 label proposals landed inside the targets at a median 46 ms including repeated frames. The `+` icon required model inference and took 32.1 seconds. These are individual synthetic measurements, not general accuracy or latency estimates.

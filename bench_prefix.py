@@ -37,5 +37,6 @@ if __name__ == '__main__':
     reference, bypass, _ = probe('right', False)
     if not (left == 'Discard' and right == retry == reference == 'Save'):
         raise SystemExit('Wrong label or cache-dependent answer')
-    if not (n == m and shared == 3840 and repeated == m-1 and bypass == 0):
+    # The 800 x 400 fixture adds 200 patches, then the question and chat suffix.
+    if not (n == m and 3840 < shared <= m - 200 and repeated == m-1 and bypass == 0):
         raise SystemExit('Unexpected prefix reuse')

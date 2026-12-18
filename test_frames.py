@@ -7,7 +7,25 @@ from unittest.mock import Mock, patch
 import mlx.core as mx
 from tokenizers import Tokenizer
 from labels import CLICK, center, requested_label
-from inkling_server import IMAGE, MODELS, ImageCache, Inkling, OutputParser, server
+from inkling_server import IMAGE, MODELS, ImageCache, Inkling, OutputParser, decode, server
+
+
+class DraftPolicy(unittest.TestCase):
+    @patch('inkling_server.stream_dspark')
+    def test_width_applies_only_to_greedy_requests(self, stream):
+        cache = object()
+        for width, temp in [(4, 0.7), (0, 0), (4, 0)]:
+            with self.subTest(width=width, temp=temp):
+                decode('model', 'draft', [7], width=width, temp=temp, prompt_cache=cache)
+                options = stream.call_args.kwargs
+                self.assertIs(options['prompt_cache'], cache)
+                self.assertEqual(options['temp'], temp)
+                if width and not temp:
+                    self.assertEqual(options['draft_len'], width)
+                    self.assertTrue(options['ngram'])
+                else:
+                    self.assertNotIn('draft_len', options)
+                    self.assertNotIn('ngram', options)
 
 
 class Frames(unittest.TestCase):
@@ -49,10 +67,10 @@ class ScreenshotPrefixes(unittest.TestCase):
         with patch('runtime_mlx.inkling.generate._prefill', return_value=result), \
                 patch('inkling_server._prefill', return_value=result):
             def run(ids, frame, drafter=draft):
-                cache.fingerprints = (((800, 400), frame),)
+                cache.fingerprints = (((40, 40), frame),) if IMAGE in ids else ()
                 return cache.prefill(model, ids, prefill_chunk=3, ordered=False, drafter=drafter)[-1]
 
-            a = [1, 2, 3, 4, IMAGE, 5, 6]
+            a = [1, 2, 3, 4, 5, 6]
             b = [1, 2, 3, 7, IMAGE, 5, 6]
             self.assertEqual(run(a, b'left'), 0)
             self.assertEqual(run(b, b'left'), 3)
@@ -63,6 +81,28 @@ class ScreenshotPrefixes(unittest.TestCase):
             cache.clear()
             self.assertEqual(run([1, IMAGE, 2, 3, 4, 5], b'left'), 0)
             self.assertIsNone(cache.prefix)
+
+    def test_pre_image_checkpoint(self):
+        cache = ImageCache(max_entries=1)
+        model, draft = Mock(), Mock()
+        result = (None, Mock(), None, 0)
+        with patch('runtime_mlx.inkling.generate._prefill', return_value=result), \
+                patch('inkling_server._prefill', return_value=result):
+            def run(text, frame):
+                ids = text + [IMAGE, IMAGE, 7, 8]
+                cache.fingerprints = (((80, 40), frame),)
+                return cache.prefill(model, ids, prefill_chunk=1024, ordered=False, drafter=draft)[-1]
+
+            for size in (512, 5300, 8000):
+                cache.clear()
+                text = [1] * size
+                self.assertEqual(run(text, b'left'), 0)
+                self.assertEqual(run(text, b'right'), min(size, cache.image_prefix_limit))
+                self.assertEqual(run(text, b'right'), size + 3)
+            cache.clear()
+            self.assertEqual(run([1] * 5000, b'left'), 0)
+            self.assertEqual(run([1] * 4000 + [2], b'left'), 0)
+            self.assertEqual(run([1] * 4000 + [3], b'right'), cache.prefix_size)
 
     def test_shared_text_with_changed_screenshot_and_drafter(self):
         cache = ImageCache(max_entries=1, min_tokens=1)
