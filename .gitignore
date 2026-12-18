@@ -1,0 +1,13 @@
+.DS_Store
+.env
+.venv/
+__pycache__/
+*.pyc
+*.log
+*.safetensors
+*.part
+/models/
+/vendor/
+/locate-fast
+/inbox.png
+/probe/

@@ -1,0 +1,9 @@
+lookatmyquant @ https://github.com/ShinMegamiBoson/lookatmyquant/archive/1b114adb6c3d6b04d7356fb02a86dea097866f2c.tar.gz
+mlx==0.32.5
+mlx-lm==0.32.2
+numpy==2.5.5
+pillow==13.0.0
+safetensors==0.8.0
+tokenizers==0.23.3
+transformers==5.27.1
+jinja2==3.1.6

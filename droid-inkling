@@ -1,0 +1,23 @@
+#!/bin/sh
+# Headless Factory profile. Keep hosted settings independent of local inference.
+set -eu
+settings=$(cd "$(dirname "$0")" && pwd)/droid.json
+if ! curl -qfsS --noproxy '*' --max-time 4 http://127.0.0.1:8080/v1/models | jq -e '.data[0].id == "inkling-2-mini"' >/dev/null; then
+    echo 'Inkling is not ready on 127.0.0.1:8080. Check the output of run.sh.' >&2
+    exit 1
+fi
+# Override generic-chat extraArgs per process, without editing the shared profile.
+case ${INKLING_EFFORT:-low} in
+  low) ;;
+  none|minimal|medium|high|xhigh|max)
+    tmp=$(mktemp -d)
+    trap 'rm -f "$tmp/inkling.json"; rmdir "$tmp"' EXIT
+    jq --arg effort "$INKLING_EFFORT" '.customModels[0].extraArgs.reasoning_effort = $effort' \
+      "$settings" > "$tmp/inkling.json"
+    settings=$tmp/inkling.json ;;
+  *) echo 'INKLING_EFFORT: expected none, minimal, low, medium, high, xhigh or max' >&2; exit 2 ;;
+esac
+set -- droid exec --settings "$settings" -m custom:Inkling-0 --spec-model custom:Inkling-0 \
+  --no-cloud-sync --no-telemetry --disable-builtin-skills --only-tools Read "$@"
+if [ "${INKLING_EFFORT:-low}" = low ]; then exec "$@"; fi
+"$@"

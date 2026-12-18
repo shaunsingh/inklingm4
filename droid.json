@@ -1,0 +1,22 @@
+{
+  "customModels": [
+    {
+      "model": "inkling-2-mini",
+      "displayName": "Inkling",
+      "provider": "generic-chat-completion-api",
+      "baseUrl": "http://127.0.0.1:8080/v1",
+      "maxOutputTokens": 4096,
+      "noImageSupport": false,
+      "extraArgs": {"reasoning_effort": "low", "temperature": 0}
+    }
+  ],
+  "sessionDefaultSettings": {
+    "model": "custom:Inkling-0",
+    "specModeModel": "custom:Inkling-0",
+    "reasoningEffort": "low",
+    "autonomyMode": "normal",
+    "autonomyLevel": "low"
+  },
+  "compactionTokenLimit": 24576,
+  "compactionModel": "custom:Inkling-0"
+}
