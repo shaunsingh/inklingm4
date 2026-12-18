@@ -143,3 +143,7 @@ To isolate input processing, I warmed each image and alternated the order of reu
 | Inbox (1280 × 800) | 10.614 s | 0.544 s | 766 |
 
 These one-token probes measure startup latency, not completed tool calls or decoding throughput.
+
+#### Choosing a tool budget
+
+For model-only proposals, start with `auto` and allow room for reasoning. With `--both --brief --effort none --limit 384`, three of four short requests produced correct proposals. On the right-hand Save layout, the request for `Discard` reached the limit without returning a point. Forcing the function with `named` produced a point in 28 tokens on each Save dialog, but one was `(0, 0)` and missed. Check the finish reason and coordinates before using a proposal.
