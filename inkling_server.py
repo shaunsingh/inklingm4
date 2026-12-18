@@ -149,7 +149,8 @@ def _preserve_response_parts(content: Any) -> Any:
 def responses_to_openai(req: dict) -> dict:
     if not isinstance(req, dict) or not isinstance(req.get('input'), list):
         return _ORIG_RESPONSES_TO_OAI(req)
-    saved: list[list] = []
+    saved = {}
+    marker = uuid.uuid4().hex
     sanitized = []
     for item in req['input']:
         if not isinstance(item, dict):
@@ -158,15 +159,15 @@ def responses_to_openai(req: dict) -> dict:
         if item.get('type') == 'function_call_output' and isinstance(item.get('output'), list):
             parts = _preserve_response_parts(item['output'])
             if any(isinstance(p, dict) and p.get('type') in KINDS for p in parts):
-                idx = len(saved)
-                saved.append(parts)
-                sanitized.append(dict(item, output=f'__INKLING_PARTS_{idx}__'))
+                key = f'__{marker}_{len(saved)}__'
+                saved[key] = parts
+                sanitized.append(dict(item, output=key))
                 continue
         content = item.get('content')
         if isinstance(content, list) and any(isinstance(p, dict) and p.get('type') in KINDS for p in content):
-            idx = len(saved)
-            saved.append(_preserve_response_parts(content))
-            sanitized.append(dict(item, content=f'__INKLING_PARTS_{idx}__'))
+            key = f'__{marker}_{len(saved)}__'
+            saved[key] = _preserve_response_parts(content)
+            sanitized.append(dict(item, content=key))
             continue
         sanitized.append(item)
     if not saved:
@@ -174,8 +175,8 @@ def responses_to_openai(req: dict) -> dict:
     oai = _ORIG_RESPONSES_TO_OAI(dict(req, input=sanitized))
     for msg in oai.get('messages', ()):
         c = msg.get('content')
-        if isinstance(c, str) and c.startswith('__INKLING_PARTS_') and c.endswith('__'):
-            msg['content'] = saved[int(c[len('__INKLING_PARTS_'):-2])]
+        if isinstance(c, str) and c in saved:
+            msg['content'] = saved[c]
     return oai
 
 
@@ -317,7 +318,7 @@ def decode(model, drafter, ids, *, width, **options):
 
 
 # ---------------------------------------------------------------------------
-# Image-aware prefix cache with optional Optane disk persistence (0 MB idle RAM)
+# Image-aware prefix cache with optional disk persistence
 # ---------------------------------------------------------------------------
 
 
@@ -328,6 +329,17 @@ def _fp_to_json(fps: tuple) -> list[list[Any]]:
 def _fp_from_json(raw: list[list[Any]]) -> tuple:
     return tuple(((int(w), int(h)), bytes.fromhex(hx)) for w, h, hx in raw)
 
+
+def _artifact_tag(model: Path, adapter: Path, drafter: str | None) -> str:
+    """Invalidate persisted KV on model, adapter or drafter replacement."""
+    files = [p for folder in (model, adapter) for p in folder.iterdir() if p.is_file()]
+    if drafter:
+        files.append(Path(drafter))
+    digest = hashlib.sha256()
+    for path in sorted(files):
+        stat = path.stat()
+        digest.update(f'{path.resolve()}:{stat.st_size}:{stat.st_mtime_ns}\n'.encode())
+    return digest.hexdigest()
 
 def _inkling_model_key(m: Any, drafter: Any, adapter_tag: str = 'openuncensored-20') -> str:
     cfg = getattr(m, 'cfg', None)
@@ -342,11 +354,9 @@ def _inkling_model_key(m: Any, drafter: Any, adapter_tag: str = 'openuncensored-
 class ImageCache(PromptCache):
     """Require both token and image identity for each cached prefix.
 
-    When `cache_dir` is set (e.g. on Intel Optane), checkpoints (`prefix`, `frame`, and
-    rolling snapshots) are persisted atomically as `.safetensors` files so:
-      - Zero extra KV snapshots stay pinned in GPU RAM beyond the 1 hot rolling entry.
-      - Factory Droid's 3,840-token opening prefix survives server restarts & reboots.
-      - Interleaved sub-requests do not evict the active conversation's screenshot prefix.
+    With prefix_only, persist a single 3,840-token opening text checkpoint.
+    With full disk caching, keep one rolling entry in RAM and up to eight
+    image-aware snapshots on disk.
     """
     fingerprints: tuple = ()
     # Droid shared 3,892 to 4,220 tokens across fresh launches. Round down to 256.
@@ -357,14 +367,21 @@ class ImageCache(PromptCache):
     frame = None
 
     def __init__(self, max_entries: int = 1, min_tokens: int = 256,
-                 cache_dir: str | Path | None = None, max_disk_entries: int = 8):
+                 cache_dir: str | Path | None = None, max_disk_entries: int = 8,
+                 prefix_only: bool = False, model_tag: str = 'openuncensored-20'):
         super().__init__(max_entries=max_entries, min_tokens=min_tokens)
         self.cache_dir = Path(cache_dir) if cache_dir else None
-        self.max_disk_entries = max(1, int(max_disk_entries))
+        self.prefix_only = prefix_only
+        self.allow_prefix_write = False
+        self.model_tag = model_tag
+        self.max_disk_entries = 1 if prefix_only else max(1, int(max_disk_entries))
         self._disk_index: dict[str, dict[str, Any]] = {}
         self._model_key: str | None = None
         if self.cache_dir is not None:
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            self.cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            info = self.cache_dir.lstat()
+            if self.cache_dir.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise ValueError('Use a private prompt cache directory (mode 0700)')
             self._load_disk_index()
 
     def _meta_path(self, eid: str) -> Path:
@@ -380,10 +397,21 @@ class ImageCache(PromptCache):
         if self.cache_dir is None:
             return
         for mp in sorted(self.cache_dir.glob('ink_*.meta.json')):
+            if mp.is_symlink() or not mp.is_file():
+                continue
             try:
                 meta = json.loads(mp.read_text())
                 eid = meta['id']
-                if meta.get('version') != 1 or not self._tensor_path(eid).is_file():
+                if not re.fullmatch(r'[a-f0-9]{12}', eid) or mp != self._meta_path(eid):
+                    continue
+                path = self._tensor_path(eid)
+                if (meta.get('version') != 1 or path.is_symlink() or not path.is_file()
+                        or path.stat().st_size != meta['bytes'] or not isinstance(meta['tokens'], list)
+                        or not isinstance(meta['model_key'], str) or type(meta['drafting']) is not bool
+                        or not isinstance(meta['used_at'], (int, float))):
+                    continue
+                if self.prefix_only and (meta['kind'] != 'prefix' or meta.get('images')
+                                         or len(meta['tokens']) != self.prefix_size or IMAGE in meta['tokens']):
                     continue
                 meta['_images'] = _fp_from_json(meta.get('images', []))
                 self._disk_index[eid] = meta
@@ -393,6 +421,9 @@ class ImageCache(PromptCache):
     def _save_disk(self, kind: str, tokens: list[int], cache_obj: Any, drafter_state: dict | None,
                    images: tuple, drafting: bool) -> None:
         if self.cache_dir is None or self._model_key is None or len(tokens) < self.min_tokens:
+            return
+        if self.prefix_only and (not self.allow_prefix_write or kind != 'prefix' or images
+                                 or len(tokens) != self.prefix_size or IMAGE in tokens):
             return
         # Deduplicate identical (model_key, drafting, tokens, images) entries on disk.
         for eid, m in list(self._disk_index.items()):
@@ -406,7 +437,11 @@ class ImageCache(PromptCache):
             return
         eid = uuid.uuid4().hex[:12]
         tpath = self._tensor_path(eid)
-        size = prompt_cache_disk._atomic_save_mlx(tpath, tensors)
+        try:
+            size = prompt_cache_disk._atomic_save_mlx(tpath, tensors)
+        except (OSError, RuntimeError) as exc:
+            server.log(f'Skipping disk checkpoint: {type(exc).__name__}')
+            return
         del tensors
         meta = {
             'version': 1,
@@ -420,7 +455,12 @@ class ImageCache(PromptCache):
             'used_at': time.time(),
             **fields,
         }
-        prompt_cache_disk._atomic_write_json(self._meta_path(eid), meta)
+        try:
+            prompt_cache_disk._atomic_write_json(self._meta_path(eid), meta)
+        except OSError as exc:
+            server.log(f'Skipping disk metadata: {type(exc).__name__}')
+            tpath.unlink(missing_ok=True)
+            return
         meta['_images'] = images
         self._disk_index[eid] = meta
         self._evict_disk()
@@ -489,11 +529,11 @@ class ImageCache(PromptCache):
         return min(boundary, self.image_prefix_limit), ()
 
     def _match(self, ids, drafting):
-        hit = super()._match(ids, drafting)
+        # Multiple rolling entries can have identical tokens but different pixels.
         # Restrict single-frame shortcut to single-image requests; multi-image uses rolling/text prefix.
         frame = self.frame if len(self.fingerprints) == 1 else None
         best = None
-        for entry in (hit, frame, self.prefix):
+        for entry in (*self._entries, frame, self.prefix):
             if entry is None or (entry['drafter'] is not None) != drafting:
                 continue
             n = len(entry['tokens'])
@@ -501,14 +541,32 @@ class ImageCache(PromptCache):
             if n < len(ids) and ids[:n] == entry['tokens'] and saved == self.fingerprints[:len(saved)]:
                 if best is None or n > len(best['tokens']):
                     best = entry
-        if best is not None:
-            return best
-        # Check Optane disk index (returns lightweight metadata descriptor if matched).
         disk_meta = self._match_disk(ids, drafting)
-        if disk_meta is not None:
+        if disk_meta is not None and (best is None or len(disk_meta['tokens']) > len(best['tokens'])):
             return {'_disk': disk_meta, 'tokens': disk_meta['tokens'], 'images': disk_meta['_images'],
                     'drafter': True if drafting else None}
-        return None
+        return best
+
+    def lookup(self, m, ids, drafting):
+        # Restore before skipping vision. A missing/corrupt file is a cache miss.
+        while True:
+            hit = self._match(ids, drafting)
+            if hit is None or '_disk' not in hit:
+                return hit
+            meta = hit['_disk']
+            try:
+                entry = self._materialize_disk_entry(m, meta)
+            except (OSError, RuntimeError, ValueError, KeyError, IndexError, TypeError) as exc:
+                self._disk_index.pop(meta['id'], None)
+                server.log(f'Ignoring unreadable prompt checkpoint: {type(exc).__name__}')
+                continue
+            self._clock += 1
+            entry['used'] = self._clock
+            if self.prefix_only:
+                self.prefix = entry
+            else:
+                self._entries = [entry]
+            return entry
 
     def _materialize_disk_entry(self, m: Any, disk_meta: dict[str, Any]) -> dict[str, Any]:
         tpath = self._tensor_path(disk_meta['id'])
@@ -528,21 +586,14 @@ class ImageCache(PromptCache):
         if self._owner is None or self._owner[0] is not m or self._owner[1] is not draft:
             self.clear()
             self._owner = (m, draft)
-            self._model_key = _inkling_model_key(m, draft)
+            self._model_key = _inkling_model_key(m, draft, self.model_tag)
         if self.max_entries < 1:
             return super().prefill(m, ids, **kwargs)
 
-        hit = self._match(ids, drafting)
+        hit = self.lookup(m, ids, drafting)
         if hit is not None:
             hit_len = len(hit['tokens'])
-            # If matched on Optane disk, materialize into L1 before delegating to super().prefill.
-            if '_disk' in hit:
-                mat = self._materialize_disk_entry(m, hit['_disk'])
-                self._clock += 1
-                mat['used'] = self._clock
-                self._entries = [mat]
-                hit = mat
-            # Upgrade a shorter text prefix (e.g. 3840) to a longer pre-image boundary (e.g. 5341) on disk.
+            # A longer pre-image checkpoint helps on the next changed screenshot.
             if self.cache_dir is not None and IMAGE in ids:
                 boundary = ids.index(IMAGE)
                 n_up = min(boundary, self.image_prefix_limit)
@@ -563,6 +614,8 @@ class ImageCache(PromptCache):
                     self._clock += 1
                     self._entries = [dict(tokens=list(ids[:n_up]), cache=state_up, images=(),
                                           drafter=dstate_up, used=self._clock)]
+                    if self.prefix_only:
+                        self.prefix = self._entries[0]
                     result = super().prefill(m, ids, **kwargs)
                     return (*result[:-1], hit_len)
             return super().prefill(m, ids, **kwargs)
@@ -586,8 +639,8 @@ class ImageCache(PromptCache):
         dstate = draft.context_state() if draft is not None else None
         snapshot = dict(tokens=list(ids[:n]), cache=state, images=images, drafter=dstate)
         if self.cache_dir is not None:
-            # Persist checkpoint to Optane and avoid pinning extra RAM copies after this request.
             self._save_disk('frame' if images else 'prefix', snapshot['tokens'], state, dstate, images, drafting)
+        if self.cache_dir is not None and not self.prefix_only:
             self._clock += 1
             snapshot['used'] = self._clock
             self._entries = [snapshot]
@@ -604,7 +657,7 @@ class ImageCache(PromptCache):
         super()._store(tokens, cache, drafter)
         if self._entries and self._entries[0]['tokens'] == tokens:
             self._entries[0]['images'] = self.fingerprints
-            if self.cache_dir is not None:
+            if self.cache_dir is not None and not self.prefix_only:
                 self._save_disk(
                     'rolling',
                     tokens,
@@ -668,7 +721,7 @@ class Inkling(server.Engine):
         self._prepare_lock = threading.Lock()
         self._gpu_lock = threading.Lock()
 
-        # Wire 100% of Inkling + drafter + BF16 vision (~6.0 GB) so idle periods never page out weights.
+        # Budget for the model, drafter and BF16 vision within the device limit.
         limit = mx.device_info()['max_recommended_working_set_size']
         resident = min(limit, 9_500_000_000 if '89' in args.model else 7_200_000_000)
         mx.set_wired_limit(resident)
@@ -687,17 +740,22 @@ class Inkling(server.Engine):
             args_for_super.prompt_cache_dir = None
 
         super()._load(args_for_super)
-        # Admit up to 4 concurrent client requests and serialize GPU execution FIFO with disconnect checks.
+        adapter = Path(args.model).parent / 'adapter'
+        if not adapter.is_dir():
+            adapter = MODELS / 'adapter'
+        # Bound admission separately from single-stream GPU execution.
         self.max_concurrent = max(1, int(getattr(args, 'max_queue', 4)))
         if args.prompt_cache:
             self.prompt_cache = ImageCache(
                 max_entries=max(1, int(args.prompt_cache)),
                 cache_dir=disk_cache_dir,
+                prefix_only=getattr(args, 'persist_prefix_only', False),
+                model_tag=_artifact_tag(Path(args.model), adapter, args.drafter) if disk_cache_dir else 'ram',
             )
             if disk_cache_dir:
                 n_existing = len(self.prompt_cache._disk_index)
-                server.log(f'Optane image-aware prompt cache active at {disk_cache_dir} ({n_existing} warm entries)')
-        attach(self.m, Path(args.model).parent / 'adapter' if (Path(args.model).parent / 'adapter').is_dir() else None)
+                server.log(f'Prompt cache at {disk_cache_dir} ({n_existing} warm entries)')
+        attach(self.m, adapter)
         self.tower = vision_tower(Path(args.model))
         server.log(f'BF16 vision loaded. MLX active {mx.get_active_memory()/1e9:.2f} GB')
 
@@ -753,6 +811,8 @@ class Inkling(server.Engine):
         if remaining <= 0:
             raise server.RequestError(400, 'Prompt exceeds available context')
         job.update(ids=ids, images=images, max_tokens=min(job['max_tokens'], remaining))
+        job['opening_text'] = not images and all(
+            msg.get('role') in ('system', 'developer', 'user') for msg in req['messages'])
         if len(images) == 1:
             job['label'] = labels.requested_label(original)
         return job
@@ -767,10 +827,14 @@ class Inkling(server.Engine):
         try:
             return self._run_locked(job, emit, gone)
         finally:
-            lock.release()
-            mx.clear_cache()
+            try:
+                mx.clear_cache()
+            finally:
+                lock.release()
 
     def _run_locked(self, job, emit, gone):
+        if gone is not None and gone():
+            raise server.ClientGone()
         images = job.get('images', [])
         if job.get('label'):
             point = labels.locate(images[0], job['label'])
@@ -785,14 +849,15 @@ class Inkling(server.Engine):
             server.log('grounding fallback: Inkling')
         cache = self.prompt_cache if job['use_cache'] else None
         if cache is not None:
+            cache.allow_prefix_write = job.get('opening_text', False)
             cache.fingerprints = tuple((im.size, hashlib.sha256(im.tobytes()).digest()) for im in images)
-            # Ensure model key is initialized before checking Optane disk hits on cold boot.
+            # Set the model key before checking disk hits on cold boot.
             if getattr(cache, '_owner', None) is None:
                 cache._owner = (self.m, self.drafter)
-                cache._model_key = _inkling_model_key(self.m, self.drafter)
+                cache._model_key = _inkling_model_key(self.m, self.drafter, cache.model_tag)
             # Skip only complete images covered by the matching snapshot.
             owner = cache._owner
-            hit = (cache._match(job['ids'], self.drafter is not None)
+            hit = (cache.lookup(self.m, job['ids'], self.drafter is not None)
                    if owner and owner[0] is self.m and owner[1] is self.drafter else None)
             if hit is not None:
                 images = images[len(hit['images']):]
@@ -826,11 +891,11 @@ def main(argv: list[str] | None = None) -> int:
     import argparse
     setting = os.environ.get('INKLING_DRAFT_WIDTH', '0')
     if setting not in ('0', '3', '4', '5', '6'):
-        raise SystemExit('INKLING_DRAFT_WIDTH must be 0 (stock), 3, 4, 5 or 6')
+        raise SystemExit('INKLING_DRAFT_WIDTH must be 0 (EAGLE-2), 3, 4, 5 or 6')
     width = int(setting)
     if width:
         inkling.stream_dspark = partial(decode, width=width)
-    server.log(f'Greedy DSpark: linear {width}' if width else 'Greedy DSpark: M4-calibrated EAGLE-2')
+    server.log(f'Greedy DSpark: linear {width}' if width else 'Greedy DSpark: EAGLE-2')
 
     server.Engine = Inkling
     server.OutputParser = OutputParser
@@ -843,6 +908,8 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog='inkling-serve', description='Local Inkling-2-Mini server on Apple Silicon MLX')
     server.add_serve_args(p)
     p.add_argument('--max-queue', type=int, default=4, help='Max queued concurrent requests before HTTP 503')
+    p.add_argument('--persist-prefix-only', action='store_true',
+                   help='Persist just one opening text prefix, keeping images and rolling turns in RAM')
     p.add_argument('--exit-zero-if-unmounted', action='store_true',
                    help='Exit 0 if /Volumes/... model path is not mounted (for launchd StartOnMount)')
     p.set_defaults(device='mlx')

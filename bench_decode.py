@@ -26,7 +26,7 @@ def load():
     args = parser.parse_args([
         str(MODELS / 'inkling'), '--model-id', 'inkling-2-mini', '--drafter',
         str(MODELS / 'drafter/mtp_4bit_5p4gb_v2.safetensors'), '--max-batch', '1',
-        '--context', '32768', '--global-kv', 'fp8', '--prefill-chunk', '1024',
+        '--context', '32768', '--global-kv', 'fp16', '--codec', 'latin', '--prefill-chunk', '1024',
         '--reasoning-effort', 'low', '--temp', '0',
     ])
     return Inkling(args)
@@ -91,7 +91,7 @@ def hit(side, tools):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--widths', type=int, choices=(0, 3, 4, 5, 6), nargs='+', default=[0, 3, 4],
-                        help='0 for stock EAGLE-2, otherwise linear DSpark block width')
+                        help='0 for EAGLE-2 (INKLING_M4_ACCEL=0 for stock), otherwise linear DSpark block width')
     parser.add_argument('--limit', type=int, default=128, help='Token cap per prompt including reasoning')
     parser.add_argument('--dialogs', action='store_true', help='Also score two model-only Save proposals')
     parser.add_argument('--repeats', type=int, default=1, help='Number of text sweeps, rotating the first width')

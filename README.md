@@ -48,30 +48,36 @@ Use `auto` instead of `labels` for model-only inference. For literal text, opt i
 
 ## Optional: Factory Droid
 
-With Droid and `jq` installed, try a read-only session in a dedicated directory:
+With Factory Droid (tested with 1.33) and `jq` installed, run these from the checkout with the server up:
 
 ```sh
-mkdir -p probe
-cp target-right.png probe/sample.png
-printf 'orchid-5742\n' > probe/value.txt
-./droid-inkling --cwd "$PWD/probe" 'Use Read once on value.txt. Reply only with its contents.'
-./droid-inkling --cwd "$PWD/probe" 'Use Read once on sample.png. Which button label is on the right? Reply only with the label.'
+./droid-inkling --cwd "$PWD" 'Read README.md and summarize it.'
+sh check_droid.sh
 ```
 
-Expected: `orchid-5742`, then `Save`. For the mirrored case, copy `target-left.png` to `probe/sample.png` and ask the same question. Expect `Discard`.
+The check uses a temporary directory. It asks Droid to read a random string, then identify the right-hand button in two mirrored dialogs at the same `sample.png` path. Expect the string, `Save`, then `Discard`. Each session must report exactly two calls to `custom:Inkling-0` and no other model. Allow several minutes.
 
-Use trusted inputs. Droid performs the file reads. The wrapper enables only `Read`, disables built-in skills, cloud sync and telemetry, and selects Inkling for main, spec and compaction through a separate `droid.json`. Model inference is local. Droid 1.33 reported `factory_credits` on this route, so check account usage separately. The default reasoning effort is `low`. Try `INKLING_EFFORT=none ./droid-inkling ...` for simple lookups.
+Use trusted inputs. The wrapper enables only `Read`, requires folder trust for project configuration, disables built-in skills, cloud sync and telemetry, and selects Inkling for main, spec and compaction through a separate `droid.json`. The working directory is not a file sandbox. Model inference is local, but Droid can contact Factory and reports `factory_credits`. Check account usage separately. The default reasoning effort is `low`. Try `INKLING_EFFORT=none ./droid-inkling ...` for simple lookups.
 
 ## Runtime and cache
 
 - [LookAtMyQuant](https://github.com/ShinMegamiBoson/lookatmyquant) 0.8.7 with the [5.4 GB quant](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB), [4-bit DSpark v2 drafter](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter) and [OpenUncensored LoRA](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored-LoRA). Check startup output for 20/20 attention projections. That count verifies attachment, not behavior. Consult upstream licenses for each component.
 - BF16 vision via [MLX-VLM](https://github.com/Blaizzy/mlx-vlm) 0.8.5 (with zero-padding before `/127.5 - 1.0` so padded borders normalize to exact `-1.0`). Setup extracts selected modules and license from a checksum-verified wheel. This integration uses private LookAtMyQuant APIs. Retest screenshot and tool-result paths after upgrades.
-- 32,768 tokens including images and output, 4,096 default output tokens, temperature 0, `--codec latin` (118,496 active tokens keeping all special tokens, `-55 MB` RAM), **FP16 global KV** (4 global layers, ~16 KB/token; 30× lower split-prefill cache-resume logit drift than `fp8`), and 1,024-token prefill chunks. The idle Metal wired limit is the lower of 7.2 GB and the system recommendation so resident weights (`5.96 GB` active) do not page out while idle.
-- **M4 8-core acceleration:** On Apple M4 (`applegpu_g16`), calibrates EAGLE-2's Bayes subtree selector to measured 8-core M4 latency (`max_T=8`, `draft_ms=10.0 ms`, replacing M5 MPP constants) and sets `DenseStage.dequant_f16` `ntg=24` (`3 × 8` cores). Boosts greedy decode by **+13.5% median** (`8.90 -> 10.10 tok/s`) and **+38.0% prose** (`7.32 -> 10.10 tok/s`) with exact lossless output. Disable with `INKLING_M4_ACCEL=0`.
-- **Protocol & concurrency:** Serves `/v1/chat/completions`, `/v1/responses` (preserving `input_image`), and `/v1/messages` (`tool_choice: auto|none|any|tool` and `tool_result` images), with FIFO GPU queueing (`--max-queue 4`). `tool_choice: "required"` / `{"type": "any"}` preserves Inkling's thinking channel rather than prefilling raw JSON headers.
-- **Optional persistent disk prefix cache (`--prompt-cache-dir`):** Persists image-fingerprinted `.safetensors` checkpoints (`prefix`, `frame`, `rolling`, up to 8 slots) across restarts at 0 MB idle RAM, automatically upgrading shorter text hits (3,840 tok) to longer pre-image boundaries (up to 6,144 tok). Without `--prompt-cache-dir`, falls back to in-memory checkpoints.
-- Reuse requires matching token IDs, model, KV mode, codec, and drafter. For image reuse the previous pixels and dimensions must also match. Check `usage.prompt_tokens_details.cached_tokens`. Set `cache_prompt: false` to bypass prompt reuse. OCR has a separate one-frame cache.
-- Greedy decoding: M4-calibrated EAGLE-2 (`max_T=8`). To experiment with linear DSpark verification and up to eight copy tokens, run `INKLING_DRAFT_WIDTH=4 ./run.sh`. Valid widths: `0` (EAGLE-2), `3`, `4`, `5`, `6`. Positive temperatures use the upstream sampler.
+- 32,768 tokens including images and output, 4,096 default output tokens, temperature 0, Latin codec, FP16 global KV and 1,024-token prefill chunks. The Latin codec uses a reduced output vocabulary. For the 5.4 GB model, the Metal wired limit is the lower of 7.2 GB and the system recommendation.
+- Greedy decoding uses EAGLE-2. On the M4 Air the default tuning uses `max_T=8`, `draft_ms=10.0` and `ntg=24` for dequantization. Set `INKLING_M4_ACCEL=0` for stock settings. For linear DSpark verification, run `INKLING_DRAFT_WIDTH=4 ./run.sh`. Valid widths: `0` (EAGLE-2), `3`, `4`, `5`, `6`. Positive temperatures use the upstream sampler.
+- API routes: `/v1/chat/completions`, `/v1/responses` and `/v1/messages`. GPU execution is serialized with a default admission limit of four requests. `tool_choice: "required"` and Anthropic `any` are treated as `auto`. Validate tool calls and arguments in the client.
+
+### Prompt privacy and restart reuse
+
+Use `./run.sh` for RAM-only caching. Check `usage.prompt_tokens_details.cached_tokens` for reuse. Matching requires the token prefix and, for cached images, matching dimensions and pixels. Only single-image requests can use the frame shortcut. Set `cache_prompt: false` to bypass prompt reuse. OCR has a separate one-frame cache.
+
+To reuse one 3,840-token opening text prefix across restarts, start the server with a dedicated, private directory on encrypted storage:
+
+```sh
+./run.sh --prompt-cache-dir "$HOME/Library/Caches/inkling-prefix" --persist-prefix-only
+```
+
+The directory must be owned by you with mode `0700`. The server creates it if missing. Token IDs in metadata can reveal prompt text, including user content. With `--persist-prefix-only`, images and rolling turns are cached only in RAM. With `--prompt-cache-dir` alone, up to eight checkpoints including image state and tool turns may be saved. Use separate directories for the two modes. Switching modes does not erase old files.
 
 ## Verification
 
@@ -90,7 +96,21 @@ Use trusted inputs. Droid performs the file reads. The wrapper enables only `Rea
 .venv/bin/python bench_prefix.py --frame  # different questions on the same frame
 ```
 
-### Measurements on the 16 GB M4 Air
+### Factory check on the 16 GB M4 Air
+
+One run of `sh check_droid.sh` with Droid 1.33, low effort and `--persist-prefix-only`:
+
+| Read result | Droid duration | Cached tokens, first / second call |
+| --- | ---: | ---: |
+| Random text, exact match | 89.6 s | 0 / 4,793 |
+| Save on the right | 82.1 s | 3,840 / 4,798 |
+| Discard on the right | 61.3 s | 3,840 / 4,798 |
+
+Each session reported just `custom:Inkling-0`. The server logged a tool call followed by a final answer. Peak MLX memory reached 9.80 GB. The opening request missed a checkpoint from a different working directory. Reuse depends on an exact prefix match, and even a warm request can spend most of its time generating tokens.
+
+### Historical measurements on the 16 GB M4 Air
+
+The following comparisons predate the M4 calibration, FP16 global KV and Latin codec defaults. Use the commands above to measure your current configuration.
 
 #### Decode throughput
 
@@ -143,8 +163,6 @@ To isolate input processing, I warmed each image and alternated the order of reu
 | Inbox (1280 × 800) | 10.614 s | 0.544 s | 766 |
 
 These one-token probes measure startup latency, not completed tool calls or decoding throughput.
-
-The frame checkpoint is restricted to single-image requests; multi-image follow-ups reuse matching text or the full rolling prompt prefix. Under `--global-kv fp8`, split-prefill resume introduced up to `0.5187` max logit drift; switching to `--global-kv fp16` cut that 30× to `0.0174`, and the two-screenshot follow-up (Save moving right -> left) now hits cleanly at both `none` (`193` tokens, `350` cached) and `low` (`162` tokens, `352` cached). With Optane disk prefix caching (`--prompt-cache-dir`), cold post-restart Factory Droid text sessions reuse `3,840` tokens (`28.64 s` vs `80.85 s` uncached).
 
 #### Choosing a tool budget
 

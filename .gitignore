@@ -5,6 +5,8 @@ __pycache__/
 *.pyc
 *.log
 *.safetensors
+ink_*.meta.json
+.inkling_cache/
 *.part
 /models/
 /vendor/

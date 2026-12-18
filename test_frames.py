@@ -310,6 +310,30 @@ class AuditHardeningTests(unittest.TestCase):
         self.assertTrue(all(short[t] < short[t + 1] for t in range(1, 8)))
         self.assertTrue(all(long_[t] > short[t] for t in range(1, 9)))
 
+    def test_opening_prefix_only_and_missing_snapshot(self):
+        tensors = {'t': mx.zeros((1,))}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+                inkling_server.prompt_cache_disk, '_serialize_mlx_snapshot', return_value=(tensors, {})):
+            directory = Path(tmp) / 'private'
+            cache = ImageCache(cache_dir=directory, prefix_only=True)
+            self.assertEqual(directory.stat().st_mode & 0o077, 0)
+            cache._model_key = 'test'
+            ids = [1] * cache.prefix_size
+            cache._save_disk('prefix', ids, Mock(), None, (), False)
+            cache.allow_prefix_write = True
+            cache._save_disk('rolling', ids, Mock(), None, (), False)
+            cache._save_disk('prefix', ids + [2], Mock(), None, (), False)
+            self.assertFalse(cache._disk_index)
+            cache._save_disk('prefix', ids, Mock(), None, (), False)
+            self.assertEqual(len(cache._disk_index), 1)
+            fresh = ImageCache(cache_dir=directory, prefix_only=True)
+            fresh._model_key = 'test'
+            self.assertIsNotNone(fresh._match(ids + [3], False))
+            next(directory.glob('*.safetensors')).unlink()
+            with patch.object(fresh, '_materialize_disk_entry', side_effect=FileNotFoundError):
+                self.assertIsNone(fresh.lookup(Mock(), ids + [3], False))
+            self.assertFalse(fresh._disk_index)
+
     def test_optane_disk_cache_persistence_and_eviction(self):
         with tempfile.TemporaryDirectory() as tmp:
             fake_tensors = {'kv_f16.0': mx.zeros((2, 8, 4, 128), dtype=mx.float16)}
