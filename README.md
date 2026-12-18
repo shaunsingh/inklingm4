@@ -65,13 +65,13 @@ Use trusted inputs. Droid performs the file reads. The wrapper enables only `Rea
 ## Runtime and cache
 
 - [LookAtMyQuant](https://github.com/ShinMegamiBoson/lookatmyquant) 0.8.7 with the [5.4 GB quant](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB), [4-bit DSpark v2 drafter](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter) and [OpenUncensored LoRA](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored-LoRA). Check startup output for 20/20 attention projections. That count verifies attachment, not behavior. Consult upstream licenses for each component.
-- BF16 vision via [MLX-VLM](https://github.com/Blaizzy/mlx-vlm) 0.8.5. Setup extracts selected modules and license from a checksum-verified wheel. This integration uses private LookAtMyQuant APIs. Retest screenshot and tool-result paths after upgrades.
-- 32,768 tokens including images and output, 4,096 default output tokens, temperature 0, FP8 global KV and 1,024-token prefill chunks. The idle Metal wired limit is the lower of 6.4 GB and the system recommendation. LookAtMyQuant temporarily requests the system recommendation during generation. Neither setting limits total memory use.
-- MLX allocation cache: 256 MiB. Prompt reuse is separate. Keep a rolling snapshot of the latest prompt and up to two shorter checkpoints in RAM:
-  - **New screenshot, same instructions:** reuse up to 6,144 tokens before the first image when there are at least 256. For long text sessions or varying instructions with a shared Droid prefix, reuse 3,840 tokens.
-  - **Same screenshot, new question:** put the image before the question. With a short header (under 256 tokens) and one image, cache through its last patch if the combined prefix is 256 to 1,855 tokens. Use the same tool definitions, effort and preceding text across requests.
-- Reuse requires matching token IDs, model and drafter. For image reuse the previous pixels and dimensions must also match. Check `usage.prompt_tokens_details.cached_tokens`. Set `cache_prompt: false` to bypass prompt reuse. OCR has a separate one-frame cache.
-- Greedy decoding: stock EAGLE-2. To experiment with linear DSpark verification and up to eight copy tokens, run `INKLING_DRAFT_WIDTH=4 ./run.sh`. Valid widths: `0` (stock), `3`, `4`, `5`, `6`. Positive temperatures use the upstream sampler.
+- BF16 vision via [MLX-VLM](https://github.com/Blaizzy/mlx-vlm) 0.8.5 (with zero-padding before `/127.5 - 1.0` so padded borders normalize to exact `-1.0`). Setup extracts selected modules and license from a checksum-verified wheel. This integration uses private LookAtMyQuant APIs. Retest screenshot and tool-result paths after upgrades.
+- 32,768 tokens including images and output, 4,096 default output tokens, temperature 0, `--codec latin` (118,496 active tokens keeping all special tokens, `-55 MB` RAM), **FP16 global KV** (4 global layers, ~16 KB/token; 30× lower split-prefill cache-resume logit drift than `fp8`), and 1,024-token prefill chunks. The idle Metal wired limit is the lower of 7.2 GB and the system recommendation so resident weights (`5.96 GB` active) do not page out while idle.
+- **M4 8-core acceleration:** On Apple M4 (`applegpu_g16`), calibrates EAGLE-2's Bayes subtree selector to measured 8-core M4 latency (`max_T=8`, `draft_ms=10.0 ms`, replacing M5 MPP constants) and sets `DenseStage.dequant_f16` `ntg=24` (`3 × 8` cores). Boosts greedy decode by **+13.5% median** (`8.90 -> 10.10 tok/s`) and **+38.0% prose** (`7.32 -> 10.10 tok/s`) with exact lossless output. Disable with `INKLING_M4_ACCEL=0`.
+- **Protocol & concurrency:** Serves `/v1/chat/completions`, `/v1/responses` (preserving `input_image`), and `/v1/messages` (`tool_choice: auto|none|any|tool` and `tool_result` images), with FIFO GPU queueing (`--max-queue 4`). `tool_choice: "required"` / `{"type": "any"}` preserves Inkling's thinking channel rather than prefilling raw JSON headers.
+- **Optional persistent disk prefix cache (`--prompt-cache-dir`):** Persists image-fingerprinted `.safetensors` checkpoints (`prefix`, `frame`, `rolling`, up to 8 slots) across restarts at 0 MB idle RAM, automatically upgrading shorter text hits (3,840 tok) to longer pre-image boundaries (up to 6,144 tok). Without `--prompt-cache-dir`, falls back to in-memory checkpoints.
+- Reuse requires matching token IDs, model, KV mode, codec, and drafter. For image reuse the previous pixels and dimensions must also match. Check `usage.prompt_tokens_details.cached_tokens`. Set `cache_prompt: false` to bypass prompt reuse. OCR has a separate one-frame cache.
+- Greedy decoding: M4-calibrated EAGLE-2 (`max_T=8`). To experiment with linear DSpark verification and up to eight copy tokens, run `INKLING_DRAFT_WIDTH=4 ./run.sh`. Valid widths: `0` (EAGLE-2), `3`, `4`, `5`, `6`. Positive temperatures use the upstream sampler.
 
 ## Verification
 
@@ -143,6 +143,8 @@ To isolate input processing, I warmed each image and alternated the order of reu
 | Inbox (1280 × 800) | 10.614 s | 0.544 s | 766 |
 
 These one-token probes measure startup latency, not completed tool calls or decoding throughput.
+
+The frame checkpoint is restricted to single-image requests; multi-image follow-ups reuse matching text or the full rolling prompt prefix. Under `--global-kv fp8`, split-prefill resume introduced up to `0.5187` max logit drift; switching to `--global-kv fp16` cut that 30× to `0.0174`, and the two-screenshot follow-up (Save moving right -> left) now hits cleanly at both `none` (`193` tokens, `350` cached) and `low` (`162` tokens, `352` cached). With Optane disk prefix caching (`--prompt-cache-dir`), cold post-restart Factory Droid text sessions reuse `3,840` tokens (`28.64 s` vs `80.85 s` uncached).
 
 #### Choosing a tool budget
 

@@ -1,13 +1,29 @@
 """Exercise Inkling's actual tokenizer and tool grammar without loading weights."""
 import json
+import tempfile
+import threading
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import mlx.core as mx
+import numpy as np
+from PIL import Image
 from tokenizers import Tokenizer
 from labels import CLICK, center, requested_label
-from inkling_server import IMAGE, MODELS, ImageCache, Inkling, OutputParser, decode, server
+import inkling_server
+from inkling_server import (
+    IMAGE,
+    MODELS,
+    ImageCache,
+    Inkling,
+    OutputParser,
+    decode,
+    encode,
+    m4_verify_ms_for_ctx,
+    server,
+)
 
 
 class DraftPolicy(unittest.TestCase):
@@ -120,6 +136,9 @@ class ScreenshotPrefixes(unittest.TestCase):
             self.assertEqual(ask(10), 0)
             self.assertEqual(ask(11), 300)
             self.assertEqual(ask(11), 302)
+            cache.fingerprints += (((800, 400), b'b'),)
+            history = header + patches + [2, 12, 4] + patches + [5]
+            self.assertIsNone(cache._match(history, True))
             self.assertEqual(ask(12, b'b'), 0)
             self.assertEqual(ask(13, b'b', (400, 800)), 0)
             self.assertEqual(ask(14, b'b', (400, 800), Mock()), 0)
@@ -226,3 +245,96 @@ class LabelGrounding(unittest.TestCase):
         self.assertIsNone(center([native], 'Print', [other]))
         self.assertIsNone(center([native, other], 'Print', [enlarged]))
         self.assertIsNone(center([native], 'Print', [enlarged, other]))
+
+
+class AuditHardeningTests(unittest.TestCase):
+    def test_encode_padding_normalizes_to_exact_minus_one(self):
+        captured = {}
+
+        def fake_tower(patches, image_grid_thw=None):
+            captured['patches'] = np.array(patches)
+            return mx.zeros((patches.shape[0], 4))
+
+        im = Image.new('RGB', (45, 45), (255, 255, 255))
+        encode(fake_tower, im)
+        arr = captured['patches']
+        # Patch (1, 1) covers pixels [40..80, 40..80]; pixel (5, 5) inside patch (1,1) is padded border.
+        pad_val = float(arr[3, 10, 10, 0])
+        self.assertAlmostEqual(pad_val, -1.0, places=6)
+        self.assertAlmostEqual(float(arr[0, 0, 0, 0]), 1.0, places=6)
+
+    def test_protocol_adapters_and_multitool_required(self):
+        tool2 = {'type': 'function', 'function': {'name': 'type_text', 'parameters': {'type': 'object'}}}
+        tools, names = inkling_server.request_tools({'tools': [CLICK, tool2], 'tool_choice': 'required'})
+        self.assertEqual(names, {'click', 'type_text'})
+        self.assertEqual(len(tools), 2)
+
+        img = {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'AAAA'}}
+        oai_a = inkling_server.anthropic_to_openai({
+            'messages': [
+                {'role': 'user', 'content': [{'type': 'text', 'text': 'hi'}, img]},
+                {'role': 'assistant', 'content': [{'type': 'tool_use', 'id': 't1', 'name': 'click', 'input': {'x': 1, 'y': 2}}]},
+                {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 't1', 'content': [img]}]},
+            ],
+            'tools': [{'name': 'click', 'input_schema': {'type': 'object'}}],
+            'tool_choice': {'type': 'any'},
+        })
+        self.assertEqual(oai_a['tool_choice'], 'required')
+        self.assertEqual(oai_a['messages'][2]['content'][0], img)
+
+        url = 'data:image/png;base64,AAAA'
+        oai_r = inkling_server.responses_to_openai({
+            'input': [
+                {'role': 'user', 'content': [{'type': 'input_text', 'text': 'see'}, {'type': 'input_image', 'image_url': url}]},
+                {'type': 'function_call', 'call_id': 'c1', 'name': 'click', 'arguments': '{"x":1,"y":2}'},
+                {'type': 'function_call_output', 'call_id': 'c1', 'output': [{'type': 'input_image', 'image_url': url}]},
+            ],
+        })
+        self.assertEqual(oai_r['messages'][0]['content'][1]['image_url'], url)
+        self.assertEqual(oai_r['messages'][2]['content'][0]['image_url'], url)
+
+    def test_gpu_queue_bails_when_client_gone(self):
+        eng = object.__new__(Inkling)
+        eng._gpu_lock = threading.Lock()
+        eng._gpu_lock.acquire()
+        try:
+            with self.assertRaises(server.ClientGone):
+                eng._run({}, lambda *a: None, lambda: True)
+        finally:
+            eng._gpu_lock.release()
+
+    def test_m4_verify_curve_monotonic(self):
+        short = m4_verify_ms_for_ctx(64, max_T=8)
+        long_ = m4_verify_ms_for_ctx(4096, max_T=8)
+        self.assertEqual(len(short), 8)
+        self.assertTrue(all(short[t] < short[t + 1] for t in range(1, 8)))
+        self.assertTrue(all(long_[t] > short[t] for t in range(1, 9)))
+
+    def test_optane_disk_cache_persistence_and_eviction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_tensors = {'kv_f16.0': mx.zeros((2, 8, 4, 128), dtype=mx.float16)}
+            fake_fields = {'fast': True, 'n_slots': 1, 'seq_len': 4, 'kv_len': [4], 'kv_start': [0],
+                           'kv_cap': [256], 'kv_is_sliding': [False]}
+            with patch.object(inkling_server.prompt_cache_disk, '_serialize_mlx_snapshot',
+                              return_value=(fake_tensors, fake_fields)):
+                c1 = ImageCache(max_entries=1, min_tokens=4, cache_dir=tmp, max_disk_entries=2)
+                c1._model_key = 'testkey'
+                fp1 = ((800, 400), b'\x01' * 32)
+                c1._save_disk('prefix', [1, 2, 3, 4], Mock(), None, (), True)
+                c1._save_disk('rolling', [1, 2, 3, 4, IMAGE, 5], Mock(), None, (fp1,), True)
+                # Reload fresh ImageCache (simulating server restart) and verify disk hit + image check!
+                c2 = ImageCache(max_entries=1, min_tokens=4, cache_dir=tmp, max_disk_entries=2)
+                c2._model_key = 'testkey'
+                c2.fingerprints = (fp1,)
+                hit = c2._match([1, 2, 3, 4, IMAGE, 5, 6], True)
+                self.assertIsNotNone(hit)
+                self.assertEqual(len(hit['tokens']), 6)
+                # Different screenshot must fall back to the 4-token text prefix!
+                c2.fingerprints = (((800, 400), b'\x02' * 32),)
+                hit2 = c2._match([1, 2, 3, 4, IMAGE, 5, 6], True)
+                self.assertIsNotNone(hit2)
+                self.assertEqual(len(hit2['tokens']), 4)
+                # Eviction keeps 'prefix' over older 'rolling' when cap=2 is exceeded.
+                c2._save_disk('rolling', [9, 9, 9, 9], Mock(), None, (), True)
+                self.assertEqual(len(c2._disk_index), 2)
+                self.assertEqual(len(list(Path(tmp).glob('ink_*.safetensors'))), 2)

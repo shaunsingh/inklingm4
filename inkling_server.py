@@ -1,39 +1,205 @@
-"""Single-stream Inkling 2 on MLX. LookAtMyQuant 0.8.7 + MLX-VLM 0.8.5 vision."""
+"""Single-stream Inkling 2 Mini on Apple Silicon MLX + optional Optane prefix cache.
+
+LookAtMyQuant 0.8.7 + MLX-VLM 0.8.5 BF16 vision + M4 8-core EAGLE-2 / Metal tuning.
+Exposes OpenAI Chat Completions (/v1/chat/completions), OpenAI Responses (/v1/responses),
+Anthropic Messages (/v1/messages), /v1/models, and /health on loopback HTTP. Never executes tools.
+"""
+from __future__ import annotations
+
 import base64
 import hashlib
 import io
 import json
 import os
 import re
+import threading
+import time
 import uuid
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import mlx.core as mx
 import numpy as np
 from PIL import Image, ImageOps
-from runtime_mlx import inkling, lora_io, server
-from runtime_mlx.inkling import PromptCache
+from runtime_mlx import inkling, lora_io, prompt_cache_disk, server
+from runtime_mlx.inkling import PromptCache, fast_kernels, generate
 from runtime_mlx.inkling.generate import _prefill, stream_dspark
+
 import labels
 from vendor.mlx_vlm.models.inkling2.vision import VisionModel
 
 ROOT = Path(__file__).resolve().parent
-MODELS = Path(os.environ.get('INKLING_MODELS') or ROOT / 'models').expanduser()
+OPTANE_MODELS = Path('/Volumes/AstraOptane/models')
+
+
+def _default_models_dir() -> Path:
+    env = os.environ.get('INKLING_MODELS')
+    if env:
+        return Path(env).expanduser()
+    if (ROOT / 'models').is_dir():
+        return ROOT / 'models'
+    if OPTANE_MODELS.is_dir():
+        return OPTANE_MODELS
+    return ROOT / 'models'
+
+
+MODELS = _default_models_dir()
 IMAGE = 200054
 KINDS = ('image', 'image_url', 'input_image')
-normalize_text = server.normalize_messages
+
+_ORIG_NORMALIZE_TEXT = server.normalize_messages
+_ORIG_REQUEST_TOOLS = server.request_tools
+_ORIG_ANTHROPIC_TO_OAI = server.anthropic_to_openai
+_ORIG_RESPONSES_TO_OAI = server.responses_to_openai
+
+# Measured 8-core Apple M4 verify latency curves (ms, T=1..16) for Inkling-2-Mini 5.4GB + LoRA.
+# Replaces LAMQ's M5 MPP constants (2.74x slope / 2.45ms draft) so EAGLE-2 picks optimal trees on M4.
+M4_VERIFY_MS_SHORT = {
+    1: 140.6, 2: 173.3, 3: 201.9, 4: 241.3, 5: 285.4, 6: 321.3, 7: 352.8, 8: 381.0,
+    9: 429.5, 10: 448.3, 11: 468.6, 12: 492.9, 13: 526.7, 14: 554.5, 15: 574.4, 16: 662.2,
+}
+M4_VERIFY_MS_LONG = {
+    1: 151.6, 2: 193.5, 3: 226.8, 4: 269.4, 5: 292.9, 6: 382.1, 7: 423.9, 8: 454.7,
+    9: 502.8, 10: 535.4, 11: 565.4, 12: 590.8, 13: 620.2, 14: 655.7, 15: 685.8, 16: 773.7,
+}
+M4_EAGLE2_DRAFT_MS = 10.0
+M4_EAGLE2_MAX_T = 8
+
+
+# ---------------------------------------------------------------------------
+# Protocol adapters (OpenAI Chat, OpenAI Responses, Anthropic Messages)
+# ---------------------------------------------------------------------------
 
 
 def normalize_messages(messages, **kwargs):
     # Let Inkling's own Jinja template delimit image parts in user and tool turns.
-    normalized = normalize_text(messages, **kwargs)
+    normalized = _ORIG_NORMALIZE_TEXT(messages, **kwargs)
     for raw, msg in zip(messages, normalized, strict=True):
         parts = raw.get('content')
         if isinstance(parts, list) and any(isinstance(p, dict) and p.get('type') in KINDS for p in parts):
             msg['content'] = parts
     return normalized
+
+
+def _extract_named_tool(choice: Any) -> str | None:
+    if isinstance(choice, dict):
+        ctype = choice.get('type')
+        if ctype == 'function':
+            fn = choice.get('function')
+            if isinstance(fn, dict) and isinstance(fn.get('name'), str):
+                return fn['name']
+            if isinstance(choice.get('name'), str):
+                return choice['name']
+        elif ctype == 'tool' and isinstance(choice.get('name'), str):
+            return choice['name']
+    return None
+
+
+def request_tools(req: dict) -> tuple[list, set[str]]:
+    choice = req.get('tool_choice')
+    if choice in (None, 'auto', 'none'):
+        return _ORIG_REQUEST_TOOLS(req)
+    normalized = dict(req, tool_choice='auto')
+    tools, names = _ORIG_REQUEST_TOOLS(normalized)
+    if choice in ('required', 'any') or (isinstance(choice, dict) and choice.get('type') in ('auto', 'any', 'required')):
+        return tools, names
+    if isinstance(choice, dict) and choice.get('type') == 'none':
+        return [], set()
+    target = _extract_named_tool(choice)
+    if target is not None:
+        if target not in names or not re.fullmatch(r'[a-zA-Z0-9_.-]{1,128}', target):
+            raise server.RequestError(400, f'tool_choice references undeclared function: {target!r}')
+        return [t for t in tools if t['function']['name'] == target], {target}
+    raise server.RequestError(400, f'unsupported tool_choice: {choice!r}')
+
+
+def anthropic_to_openai(req: dict) -> dict:
+    tc = req.get('tool_choice')
+    forwarded_tc = None
+    if isinstance(tc, dict) and tc.get('type') in ('any', 'tool'):
+        req = dict(req)
+        req.pop('tool_choice', None)
+        forwarded_tc = 'required' if tc['type'] == 'any' else {'type': 'function', 'function': {'name': tc.get('name')}}
+    oai = _ORIG_ANTHROPIC_TO_OAI(req)
+    if forwarded_tc is not None:
+        oai['tool_choice'] = forwarded_tc
+    return oai
+
+
+def _preserve_response_parts(content: Any) -> Any:
+    if not isinstance(content, list):
+        return content
+    out = []
+    for p in content:
+        if isinstance(p, str):
+            out.append({'type': 'text', 'text': p})
+        elif isinstance(p, dict):
+            ptype = p.get('type')
+            if ptype in (None, 'text', 'input_text', 'output_text'):
+                out.append({'type': 'text', 'text': str(p.get('text', ''))})
+            elif ptype in KINDS:
+                out.append(p)
+            else:
+                out.append({'type': 'text', 'text': json.dumps(p, ensure_ascii=False)})
+    return out
+
+
+def responses_to_openai(req: dict) -> dict:
+    if not isinstance(req, dict) or not isinstance(req.get('input'), list):
+        return _ORIG_RESPONSES_TO_OAI(req)
+    saved: list[list] = []
+    sanitized = []
+    for item in req['input']:
+        if not isinstance(item, dict):
+            sanitized.append(item)
+            continue
+        if item.get('type') == 'function_call_output' and isinstance(item.get('output'), list):
+            parts = _preserve_response_parts(item['output'])
+            if any(isinstance(p, dict) and p.get('type') in KINDS for p in parts):
+                idx = len(saved)
+                saved.append(parts)
+                sanitized.append(dict(item, output=f'__INKLING_PARTS_{idx}__'))
+                continue
+        content = item.get('content')
+        if isinstance(content, list) and any(isinstance(p, dict) and p.get('type') in KINDS for p in content):
+            idx = len(saved)
+            saved.append(_preserve_response_parts(content))
+            sanitized.append(dict(item, content=f'__INKLING_PARTS_{idx}__'))
+            continue
+        sanitized.append(item)
+    if not saved:
+        return _ORIG_RESPONSES_TO_OAI(req)
+    oai = _ORIG_RESPONSES_TO_OAI(dict(req, input=sanitized))
+    for msg in oai.get('messages', ()):
+        c = msg.get('content')
+        if isinstance(c, str) and c.startswith('__INKLING_PARTS_') and c.endswith('__'):
+            msg['content'] = saved[int(c[len('__INKLING_PARTS_'):-2])]
+    return oai
+
+
+def _apply_extra_reasoning_kwargs(req: dict) -> dict:
+    ctk = req.get('chat_template_kwargs')
+    enable_thinking = req.get('enable_thinking')
+    effort = req.get('reasoning_effort')
+    if isinstance(ctk, dict):
+        if effort is None and ctk.get('reasoning_effort') is not None:
+            effort = ctk['reasoning_effort']
+        if enable_thinking is None and ctk.get('enable_thinking') is not None:
+            enable_thinking = ctk['enable_thinking']
+    if effort is None and enable_thinking is False:
+        effort = 'none'
+    elif effort is None and enable_thinking is True:
+        effort = 'low'
+    if effort is not None and effort != req.get('reasoning_effort'):
+        req = dict(req, reasoning_effort=effort)
+    return req
+
+
+# ---------------------------------------------------------------------------
+# Vision & OpenUncensored LoRA
+# ---------------------------------------------------------------------------
 
 
 def screenshot(part):
@@ -57,34 +223,38 @@ def grid(im):
 
 def encode(tower, im):
     rows, cols = grid(im)
-    pixels = np.full((rows * 40, cols * 40, 3), -1, np.float32)
+    # Zero-pad before /127.5 - 1 so padded borders normalize to exact -1.0 (not -1.0078).
+    pixels = np.zeros((rows * 40, cols * 40, 3), np.float32)
     pixels[:im.height, :im.width] = np.asarray(im)
-    pixels = pixels / 127.5 - 1
+    pixels = pixels / 127.5 - 1.0
     patches = pixels.reshape(rows, 40, cols, 40, 3).transpose(0, 2, 1, 3, 4)
     result = tower(mx.array(patches.reshape(-1, 40, 40, 3)), image_grid_thw=[[1, rows, cols]])
     mx.eval(result)
     return result
 
 
-def vision_tower(model):
-    config = json.loads((model / 'config.json').read_text())['vision_config']
+def vision_tower(model_path: Path):
+    config = json.loads((model_path / 'config.json').read_text())['vision_config']
     tower = VisionModel(SimpleNamespace(num_channels=3, rope_theta=10000., **config))
-    weights = mx.load(str(model / 'vision_bf16.safetensors'))
+    weights = mx.load(str(model_path / 'vision_bf16.safetensors'))
+
     def key(name):
         name = name.removeprefix('model.visual.').removeprefix('backbone.')
         return (name.replace('ln_pre.', 'pre_layernorm.')
                 .replace('.ln_1.', '.layernorm_before.').replace('.ln_2.', '.layernorm_after.')
                 .replace('.ls_1.gamma', '.lambda_1').replace('.ls_2.gamma', '.lambda_2')
                 .replace('.mlp.c_fc.', '.mlp.fc1.').replace('.mlp.c_proj.', '.mlp.fc2.'))
+
     tower.load_weights([(key(k), v) for k, v in weights.items()], strict=True)
     tower.eval()
     mx.eval(tower.parameters())
     return tower
 
 
-def attach(model):
+def attach(model, adapter_dir: Path | None = None):
     # Original Inkling wo_ud corresponds to the output linear, not the gate.
-    adapter = lora_io.load_adapter(MODELS / 'adapter')
+    src = adapter_dir or (MODELS / 'adapter')
+    adapter = lora_io.load_adapter(src)
     mapped = {}
     for name, value in adapter.weights.items():
         match = re.search(r'layers\.(\d+)\.attn\.wo_ud$', name)
@@ -98,15 +268,194 @@ def attach(model):
     server.log('OpenUncensored: 20/20 attention projections attached')
 
 
+# ---------------------------------------------------------------------------
+# M4 8-core EAGLE-2 & Metal kernel acceleration
+# ---------------------------------------------------------------------------
+
+
+def m4_verify_ms_for_ctx(ctx_len: int, *, max_T: int = 16) -> dict[int, float]:
+    w = max(0.0, min(1.0, (float(ctx_len) - 64.0) / 2000.0))
+    hi = max(8, min(16, int(max_T)))
+    return {T: M4_VERIFY_MS_SHORT[T] * (1.0 - w) + M4_VERIFY_MS_LONG[T] * w for T in range(1, hi + 1)}
+
+
+def install_m4_8core_accel() -> bool:
+    """Calibrate EAGLE-2 cost model & prefill dequant threadgroups for 8-core Apple M4."""
+    if os.environ.get('INKLING_M4_ACCEL') == '0' or not fast_kernels._is_m4():
+        return False
+
+    # 1. Calibrate EAGLE-2 Bayes subtree selector to actual 8-core M4 latency & cap max_T=8.
+    generate.m5_verify_ms_for_ctx = m4_verify_ms_for_ctx
+    generate.M5_EAGLE2_DRAFT_MS = M4_EAGLE2_DRAFT_MS
+    generate.M5_EAGLE2_DRAFT_MS_BY_BUCKETS = {k: M4_EAGLE2_DRAFT_MS for k in range(1, 9)}
+
+    orig_e2 = generate._stream_dspark_eagle2
+    if not getattr(orig_e2, '_m4_calibrated', False):
+        def _m4_e2(*args, max_T=M4_EAGLE2_MAX_T, **kwargs):
+            return orig_e2(*args, max_T=min(int(max_T), M4_EAGLE2_MAX_T), **kwargs)
+
+        _m4_e2._m4_calibrated = True  # type: ignore[attr-defined]
+        generate._stream_dspark_eagle2 = _m4_e2
+
+    # 2. Align DenseStage.dequant_f16 threadgroup count to 3x8=24 (instead of 10-core M4 default 10).
+    orig_dq = fast_kernels.DenseStage.dequant_f16
+    if not getattr(orig_dq, '_m4_8core', False):
+        def _dq_8core(self, ntg: int | None = None):
+            return orig_dq(self, ntg=24 if ntg is None else ntg)
+
+        _dq_8core._m4_8core = True  # type: ignore[attr-defined]
+        fast_kernels.DenseStage.dequant_f16 = _dq_8core
+
+    return True
+
+
+def decode(model, drafter, ids, *, width, **options):
+    """Use narrow linear verification only for greedy single-stream requests."""
+    if width and options['temp'] == 0:
+        options.update(draft_len=width, ngram=True, ngram_max_draft=8)
+    return stream_dspark(model, drafter, ids, **options)
+
+
+# ---------------------------------------------------------------------------
+# Image-aware prefix cache with optional Optane disk persistence (0 MB idle RAM)
+# ---------------------------------------------------------------------------
+
+
+def _fp_to_json(fps: tuple) -> list[list[Any]]:
+    return [[int(sz[0]), int(sz[1]), dig.hex()] for sz, dig in fps]
+
+
+def _fp_from_json(raw: list[list[Any]]) -> tuple:
+    return tuple(((int(w), int(h)), bytes.fromhex(hx)) for w, h, hx in raw)
+
+
+def _inkling_model_key(m: Any, drafter: Any, adapter_tag: str = 'openuncensored-20') -> str:
+    cfg = getattr(m, 'cfg', None)
+    kv = getattr(cfg, 'global_kv_mode', 'fp16')
+    codec = getattr(getattr(m, 'lm_head', None), 'codec', 'full')
+    pdir = str(getattr(m, 'packed_dir', 'unknown'))
+    return hashlib.sha256(
+        f'inkling|{pdir}|kv={kv}|codec={codec}|draft={drafter is not None}|ad={adapter_tag}'.encode()
+    ).hexdigest()[:20]
+
+
 class ImageCache(PromptCache):
-    """Require both token and image identity for each cached prefix."""
-    fingerprints = ()
+    """Require both token and image identity for each cached prefix.
+
+    When `cache_dir` is set (e.g. on Intel Optane), checkpoints (`prefix`, `frame`, and
+    rolling snapshots) are persisted atomically as `.safetensors` files so:
+      - Zero extra KV snapshots stay pinned in GPU RAM beyond the 1 hot rolling entry.
+      - Factory Droid's 3,840-token opening prefix survives server restarts & reboots.
+      - Interleaved sub-requests do not evict the active conversation's screenshot prefix.
+    """
+    fingerprints: tuple = ()
     # Droid shared 3,892 to 4,220 tokens across fresh launches. Round down to 256.
     prefix_size = 3840
     # Bound the extra KV state to six prefill chunks, even on long transcripts.
     image_prefix_limit = 6144
     prefix = None
     frame = None
+
+    def __init__(self, max_entries: int = 1, min_tokens: int = 256,
+                 cache_dir: str | Path | None = None, max_disk_entries: int = 8):
+        super().__init__(max_entries=max_entries, min_tokens=min_tokens)
+        self.cache_dir = Path(cache_dir) if cache_dir else None
+        self.max_disk_entries = max(1, int(max_disk_entries))
+        self._disk_index: dict[str, dict[str, Any]] = {}
+        self._model_key: str | None = None
+        if self.cache_dir is not None:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            self._load_disk_index()
+
+    def _meta_path(self, eid: str) -> Path:
+        assert self.cache_dir is not None
+        return self.cache_dir / f'ink_{eid}.meta.json'
+
+    def _tensor_path(self, eid: str) -> Path:
+        assert self.cache_dir is not None
+        return self.cache_dir / f'ink_{eid}.safetensors'
+
+    def _load_disk_index(self) -> None:
+        self._disk_index.clear()
+        if self.cache_dir is None:
+            return
+        for mp in sorted(self.cache_dir.glob('ink_*.meta.json')):
+            try:
+                meta = json.loads(mp.read_text())
+                eid = meta['id']
+                if meta.get('version') != 1 or not self._tensor_path(eid).is_file():
+                    continue
+                meta['_images'] = _fp_from_json(meta.get('images', []))
+                self._disk_index[eid] = meta
+            except Exception:
+                continue
+
+    def _save_disk(self, kind: str, tokens: list[int], cache_obj: Any, drafter_state: dict | None,
+                   images: tuple, drafting: bool) -> None:
+        if self.cache_dir is None or self._model_key is None or len(tokens) < self.min_tokens:
+            return
+        # Deduplicate identical (model_key, drafting, tokens, images) entries on disk.
+        for eid, m in list(self._disk_index.items()):
+            if (m['model_key'] == self._model_key and bool(m['drafting']) == drafting
+                    and m['tokens'] == tokens and m['_images'] == images):
+                m['used_at'] = time.time()
+                return
+        try:
+            tensors, fields = prompt_cache_disk._serialize_mlx_snapshot(cache_obj, drafter_state)
+        except Exception:
+            return
+        eid = uuid.uuid4().hex[:12]
+        tpath = self._tensor_path(eid)
+        size = prompt_cache_disk._atomic_save_mlx(tpath, tensors)
+        del tensors
+        meta = {
+            'version': 1,
+            'id': eid,
+            'kind': kind,
+            'model_key': self._model_key,
+            'drafting': drafting,
+            'tokens': list(tokens),
+            'images': _fp_to_json(images),
+            'bytes': size,
+            'used_at': time.time(),
+            **fields,
+        }
+        prompt_cache_disk._atomic_write_json(self._meta_path(eid), meta)
+        meta['_images'] = images
+        self._disk_index[eid] = meta
+        self._evict_disk()
+
+    def _evict_disk(self) -> None:
+        while len(self._disk_index) > self.max_disk_entries:
+            # Prefer retaining 'prefix' checkpoints (Droid system prompt) over older rolling turns.
+            victim_id = min(
+                self._disk_index,
+                key=lambda k: (1 if self._disk_index[k].get('kind') == 'prefix' else 0,
+                               float(self._disk_index[k].get('used_at', 0.0))),
+            )
+            self._disk_index.pop(victim_id, None)
+            for p in (self._meta_path(victim_id), self._tensor_path(victim_id)):
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _match_disk(self, ids: list[int], drafting: bool) -> dict[str, Any] | None:
+        if self.cache_dir is None or self._model_key is None:
+            return None
+        best = None
+        for meta in self._disk_index.values():
+            if meta.get('model_key') != self._model_key or bool(meta.get('drafting')) != drafting:
+                continue
+            saved = meta['_images']
+            if meta.get('kind') == 'frame' and len(self.fingerprints) != 1:
+                continue
+            toks = meta['tokens']
+            n = len(toks)
+            if n < len(ids) and (best is None or n > len(best['tokens'])):
+                if ids[:n] == toks and saved == self.fingerprints[:len(saved)]:
+                    best = meta
+        return best
 
     def clear(self):
         self.prefix = None
@@ -119,8 +468,7 @@ class ImageCache(PromptCache):
             return self.prefix_size, ()
         boundary = ids.index(IMAGE)
         if boundary < 256:
-            # A short header followed by one screenshot: reuse all its patches
-            # across different questions. Never split an image or cache history.
+            # Short header followed by one screenshot: reuse all its patches across new questions.
             if len(self.fingerprints) == 1:
                 end = len(ids) - ids[::-1].index(IMAGE)
                 if 256 <= end <= 1855:  # 255 header tokens + 40 x 40 patches
@@ -132,55 +480,144 @@ class ImageCache(PromptCache):
         previous = self.prefix['tokens'] if self.prefix is not None else []
         if len(previous) >= n and previous[:n] == ids[:n]:
             return n, ()
+        if self.cache_dir is not None and self._model_key is not None:
+            for meta in self._disk_index.values():
+                if (meta.get('model_key') == self._model_key and meta.get('kind') == 'prefix'
+                        and len(meta['tokens']) >= n and meta['tokens'][:n] == ids[:n]
+                        and len(meta['tokens']) > n):
+                    return n, ()
         return min(boundary, self.image_prefix_limit), ()
 
+    def _match(self, ids, drafting):
+        hit = super()._match(ids, drafting)
+        # Restrict single-frame shortcut to single-image requests; multi-image uses rolling/text prefix.
+        frame = self.frame if len(self.fingerprints) == 1 else None
+        best = None
+        for entry in (hit, frame, self.prefix):
+            if entry is None or (entry['drafter'] is not None) != drafting:
+                continue
+            n = len(entry['tokens'])
+            saved = entry['images']
+            if n < len(ids) and ids[:n] == entry['tokens'] and saved == self.fingerprints[:len(saved)]:
+                if best is None or n > len(best['tokens']):
+                    best = entry
+        if best is not None:
+            return best
+        # Check Optane disk index (returns lightweight metadata descriptor if matched).
+        disk_meta = self._match_disk(ids, drafting)
+        if disk_meta is not None:
+            return {'_disk': disk_meta, 'tokens': disk_meta['tokens'], 'images': disk_meta['_images'],
+                    'drafter': True if drafting else None}
+        return None
+
+    def _materialize_disk_entry(self, m: Any, disk_meta: dict[str, Any]) -> dict[str, Any]:
+        tpath = self._tensor_path(disk_meta['id'])
+        cache_obj, drafter_state = prompt_cache_disk._restore_mlx_chain(m, [(disk_meta, tpath)])
+        disk_meta['used_at'] = time.time()
+        return {
+            'tokens': disk_meta['tokens'],
+            'cache': cache_obj,
+            'images': disk_meta['_images'],
+            'drafter': drafter_state,
+        }
+
     def prefill(self, m, prompt_ids, **kwargs):
+        ids = list(prompt_ids)
         draft = kwargs.get('drafter')
+        drafting = draft is not None
         if self._owner is None or self._owner[0] is not m or self._owner[1] is not draft:
             self.clear()
             self._owner = (m, draft)
-        if self.max_entries < 1 or self._match(prompt_ids, draft is not None) is not None:
-            return super().prefill(m, prompt_ids, **kwargs)
+            self._model_key = _inkling_model_key(m, draft)
+        if self.max_entries < 1:
+            return super().prefill(m, ids, **kwargs)
+
+        hit = self._match(ids, drafting)
+        if hit is not None:
+            hit_len = len(hit['tokens'])
+            # If matched on Optane disk, materialize into L1 before delegating to super().prefill.
+            if '_disk' in hit:
+                mat = self._materialize_disk_entry(m, hit['_disk'])
+                self._clock += 1
+                mat['used'] = self._clock
+                self._entries = [mat]
+                hit = mat
+            # Upgrade a shorter text prefix (e.g. 3840) to a longer pre-image boundary (e.g. 5341) on disk.
+            if self.cache_dir is not None and IMAGE in ids:
+                boundary = ids.index(IMAGE)
+                n_up = min(boundary, self.image_prefix_limit)
+                if boundary >= 256 and hit_len < n_up < len(ids) - 1:
+                    cache_up = hit['cache'].clone()
+                    if draft is not None:
+                        draft.restore_context(hit['drafter'])
+                    _, state_up, taps_up, start_up = _prefill(
+                        m, ids[hit_len:n_up], cache_up, ordered=False, output_head=False,
+                        prefill_chunk=kwargs['prefill_chunk'], tap_visits=kwargs.get('tap_visits', ()),
+                        drafter=draft, pos0=hit_len)
+                    if draft is not None:
+                        draft.push_context(taps_up, start_pos=start_up)
+                    if hasattr(state_up, 'state') and isinstance(state_up.state, (list, tuple)):
+                        mx.eval(*state_up.state)
+                    dstate_up = draft.context_state() if draft is not None else None
+                    self._save_disk('prefix', ids[:n_up], state_up, dstate_up, (), drafting)
+                    self._clock += 1
+                    self._entries = [dict(tokens=list(ids[:n_up]), cache=state_up, images=(),
+                                          drafter=dstate_up, used=self._clock)]
+                    result = super().prefill(m, ids, **kwargs)
+                    return (*result[:-1], hit_len)
+            return super().prefill(m, ids, **kwargs)
 
         self.frame = None
-        n, images = self._checkpoint(prompt_ids)
-        if not n or len(prompt_ids) <= n + 1:
-            return super().prefill(m, prompt_ids, **kwargs)
+        n, images = self._checkpoint(ids)
+        if not n or len(ids) <= n + 1:
+            return super().prefill(m, ids, **kwargs)
 
         if not images:
             self.prefix = None
         if draft is not None:
             draft.reset()
         _, state, taps, start = _prefill(
-            m, prompt_ids[:n], m.make_cache(), ordered=False, output_head=False,
+            m, ids[:n], m.make_cache(), ordered=False, output_head=False,
             prefill_chunk=kwargs['prefill_chunk'], tap_visits=kwargs.get('tap_visits', ()), drafter=draft)
         if draft is not None:
             draft.push_context(taps, start_pos=start)
-        snapshot = dict(tokens=list(prompt_ids[:n]), cache=state, images=images,
-                        drafter=draft.context_state() if draft is not None else None)
-        if images:
-            self.frame = snapshot
+        if hasattr(state, 'state') and isinstance(state.state, (list, tuple)):
+            mx.eval(*state.state)
+        dstate = draft.context_state() if draft is not None else None
+        snapshot = dict(tokens=list(ids[:n]), cache=state, images=images, drafter=dstate)
+        if self.cache_dir is not None:
+            # Persist checkpoint to Optane and avoid pinning extra RAM copies after this request.
+            self._save_disk('frame' if images else 'prefix', snapshot['tokens'], state, dstate, images, drafting)
+            self._clock += 1
+            snapshot['used'] = self._clock
+            self._entries = [snapshot]
         else:
-            self.prefix = snapshot
-        # Same-request prefill does not count as a hit in API usage.
-        result = super().prefill(m, prompt_ids, **kwargs)
+            if images:
+                self.frame = snapshot
+            else:
+                self.prefix = snapshot
+        # Same-request checkpoint prefill does not count as a hit in API usage.
+        result = super().prefill(m, ids, **kwargs)
         return (*result[:-1], 0)
-
-    def _match(self, ids, drafting):
-        hit = super()._match(ids, drafting)
-        for entry in (hit, self.frame, self.prefix):
-            if entry is None or (entry['drafter'] is not None) != drafting:
-                continue
-            n = len(entry['tokens'])
-            saved = entry['images']
-            if n < len(ids) and ids[:n] == entry['tokens'] and saved == self.fingerprints[:len(saved)]:
-                return entry
-        return None
 
     def _store(self, tokens, cache, drafter):
         super()._store(tokens, cache, drafter)
         if self._entries and self._entries[0]['tokens'] == tokens:
             self._entries[0]['images'] = self.fingerprints
+            if self.cache_dir is not None:
+                self._save_disk(
+                    'rolling',
+                    tokens,
+                    self._entries[0]['cache'],
+                    self._entries[0]['drafter'],
+                    self.fingerprints,
+                    drafter is not None,
+                )
+
+
+# ---------------------------------------------------------------------------
+# Tool output parser & Engine
+# ---------------------------------------------------------------------------
 
 
 class SelectedTool(frozenset):
@@ -222,57 +659,84 @@ class OutputParser(server.OutputParser):
         return self._release() + super().close()
 
 
-def decode(model, drafter, ids, *, width, **options):
-    """Use narrow linear verification only for greedy single-stream requests."""
-    if width and options['temp'] == 0:
-        options.update(draft_len=width, ngram=True, ngram_max_draft=8)
-    return stream_dspark(model, drafter, ids, **options)
-
-
 class Inkling(server.Engine):
     cache_mib = 256
 
     def _load(self, args):
         if args.max_batch != 1:
             raise ValueError('Image embedding requires single-stream inference')
-        # Avoid paging resident weights during generation. Respect the system's Metal limit.
+        self._prepare_lock = threading.Lock()
+        self._gpu_lock = threading.Lock()
+
+        # Wire 100% of Inkling + drafter + BF16 vision (~6.0 GB) so idle periods never page out weights.
         limit = mx.device_info()['max_recommended_working_set_size']
-        resident = min(limit, 6_400_000_000)
+        resident = min(limit, 9_500_000_000 if '89' in args.model else 7_200_000_000)
         mx.set_wired_limit(resident)
         mx.set_cache_limit(self.cache_mib * 1024**2)
         server.log(f'Metal resident limit {resident/1e9:.2f} GB of {limit/1e9:.2f} GB, '
                    f'MLX allocation cache {self.cache_mib} MiB')
-        super()._load(args)
-        self.max_concurrent = 1
+
+        if install_m4_8core_accel():
+            server.log(f'M4 8-core accel enabled (EAGLE-2 calibrated max_T={M4_EAGLE2_MAX_T}, draft_ms={M4_EAGLE2_DRAFT_MS}, dequant ntg=24)')
+
+        # Handle disk prompt cache ourselves with image-fingerprint validation.
+        disk_cache_dir = getattr(args, 'prompt_cache_dir', None)
+        args_for_super = args
+        if disk_cache_dir:
+            args_for_super = SimpleNamespace(**vars(args))
+            args_for_super.prompt_cache_dir = None
+
+        super()._load(args_for_super)
+        # Admit up to 4 concurrent client requests and serialize GPU execution FIFO with disconnect checks.
+        self.max_concurrent = max(1, int(getattr(args, 'max_queue', 4)))
         if args.prompt_cache:
-            self.prompt_cache = ImageCache(max_entries=1)
-        attach(self.m)
+            self.prompt_cache = ImageCache(
+                max_entries=max(1, int(args.prompt_cache)),
+                cache_dir=disk_cache_dir,
+            )
+            if disk_cache_dir:
+                n_existing = len(self.prompt_cache._disk_index)
+                server.log(f'Optane image-aware prompt cache active at {disk_cache_dir} ({n_existing} warm entries)')
+        attach(self.m, Path(args.model).parent / 'adapter' if (Path(args.model).parent / 'adapter').is_dir() else None)
         self.tower = vision_tower(Path(args.model))
         server.log(f'BF16 vision loaded. MLX active {mx.get_active_memory()/1e9:.2f} GB')
 
     def prepare(self, req):
+        lock = getattr(self, '_prepare_lock', None)
+        if lock is None:
+            return self._prepare_unlocked(req)
+        with lock:
+            return self._prepare_unlocked(req)
+
+    def _prepare_unlocked(self, req):
+        req = _apply_extra_reasoning_kwargs(req)
         model_id = self.args.model_id or Path(self.args.model).name
         if req.get('model', model_id) != model_id:
             raise server.RequestError(409, f'Active model is {model_id}', 'model_changed')
         original = req
         choice = req.get('tool_choice')
-        selected = isinstance(choice, dict) or choice == 'required'
-        if selected:
+        selected_name = None
+        if choice == 'required' or (isinstance(choice, dict) and choice.get('type') in ('any', 'required')):
+            # Preserve Inkling's thinking channel; forcing a prefilled tool header degrades grounding.
             req = dict(req, tool_choice='auto')
             tools, names = server.request_tools(req)
-            if choice == 'required' and len(names) == 1:
-                name = next(iter(names))
-            elif isinstance(choice, dict) and choice.get('type') == 'function' and isinstance(choice.get('function'), dict):
-                name = choice['function'].get('name')
-            else:
-                name = None
+            if not names:
+                raise server.RequestError(400, 'tool_choice requires at least one declared tool')
+            req['tools'] = tools
+        elif isinstance(choice, dict) and choice.get('type') in ('function', 'tool'):
+            req = dict(req, tool_choice='auto')
+            tools, names = server.request_tools(req)
+            name = _extract_named_tool(choice)
             if not isinstance(name, str) or name not in names or not re.fullmatch(r'[a-zA-Z0-9_.-]{1,64}', name):
                 raise server.RequestError(400, 'Select one declared function by name')
+            selected_name = name
             req['tools'] = [t for t in tools if t['function']['name'] == name]
+
         job = super().prepare(req)
-        if selected:
-            job['tool_names'] = SelectedTool([name])
-            job['ids'].extend([self.ids['model'], *self.tokenize(name), self.ids['tool_json']])
+        if selected_name is not None:
+            job['tool_names'] = SelectedTool([selected_name])
+            job['ids'].extend([self.ids['model'], *self.tokenize(selected_name), self.ids['tool_json']])
+
         parts = [part for msg in req['messages'] if isinstance(msg.get('content'), list)
                  for part in msg['content'] if isinstance(part, dict) and part.get('type') in KINDS]
         if len(parts) > 8 or job['ids'].count(IMAGE) != len(parts):
@@ -294,6 +758,19 @@ class Inkling(server.Engine):
         return job
 
     def _run(self, job, emit, gone):
+        lock = getattr(self, '_gpu_lock', None)
+        if lock is None:
+            return self._run_locked(job, emit, gone)
+        while not lock.acquire(timeout=0.25):
+            if gone():
+                raise server.ClientGone()
+        try:
+            return self._run_locked(job, emit, gone)
+        finally:
+            lock.release()
+            mx.clear_cache()
+
+    def _run_locked(self, job, emit, gone):
         images = job.get('images', [])
         if job.get('label'):
             point = labels.locate(images[0], job['label'])
@@ -309,6 +786,10 @@ class Inkling(server.Engine):
         cache = self.prompt_cache if job['use_cache'] else None
         if cache is not None:
             cache.fingerprints = tuple((im.size, hashlib.sha256(im.tobytes()).digest()) for im in images)
+            # Ensure model key is initialized before checking Optane disk hits on cold boot.
+            if getattr(cache, '_owner', None) is None:
+                cache._owner = (self.m, self.drafter)
+                cache._model_key = _inkling_model_key(self.m, self.drafter)
             # Skip only complete images covered by the matching snapshot.
             owner = cache._owner
             hit = (cache._match(job['ids'], self.drafter is not None)
@@ -341,17 +822,36 @@ class Inkling(server.Engine):
             self.m.embed = embed
 
 
-if __name__ == '__main__':
+def main(argv: list[str] | None = None) -> int:
+    import argparse
     setting = os.environ.get('INKLING_DRAFT_WIDTH', '0')
     if setting not in ('0', '3', '4', '5', '6'):
         raise SystemExit('INKLING_DRAFT_WIDTH must be 0 (stock), 3, 4, 5 or 6')
     width = int(setting)
-    # LAMQ imports the package-level entry point inside Engine._run.
     if width:
         inkling.stream_dspark = partial(decode, width=width)
-    server.log(f'Greedy DSpark: linear {width}' if width else 'Greedy DSpark: stock')
+    server.log(f'Greedy DSpark: linear {width}' if width else 'Greedy DSpark: M4-calibrated EAGLE-2')
+
     server.Engine = Inkling
     server.OutputParser = OutputParser
     server.normalize_messages = normalize_messages
+    server.request_tools = request_tools
+    server.anthropic_to_openai = anthropic_to_openai
+    server.responses_to_openai = responses_to_openai
     server.MAX_REQUEST_BYTES = 24 * 1024**2
-    raise SystemExit(server.main(default_device='mlx'))
+
+    p = argparse.ArgumentParser(prog='inkling-serve', description='Local Inkling-2-Mini server on Apple Silicon MLX')
+    server.add_serve_args(p)
+    p.add_argument('--max-queue', type=int, default=4, help='Max queued concurrent requests before HTTP 503')
+    p.add_argument('--exit-zero-if-unmounted', action='store_true',
+                   help='Exit 0 if /Volumes/... model path is not mounted (for launchd StartOnMount)')
+    p.set_defaults(device='mlx')
+    args = p.parse_args(argv)
+    if args.exit_zero_if_unmounted and args.model.startswith('/Volumes/') and not Path(args.model).exists():
+        server.log(f'Waiting for volume to mount ({args.model})')
+        return 0
+    return server.serve(args)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
